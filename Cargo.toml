@@ -1,9 +1,9 @@
 [package]
 name = "hyprsnow"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Alex Spinu"]
-description = "Simple and configurable snow effect for Hyprland"
+description = "Configurable snow overlay for Hyprland, with wind, depth and snow that piles up on your windows"
 keywords = ["hyprland", "snow", "effect", "lua"]
 categories = ["graphics", "command-line-utilities"]
 documentation = "https://github.com/spinualexandru/hyprsnow#readme"
@@ -15,9 +15,7 @@ license = "MIT"
 iced = { version = "0.14.0", features = ["canvas", "smol", "image"] }
 iced_layershell = "0.19.1"
 clap = { version = "4.6.10", features = ["derive"] }
-rand = "0.10.4"
-hyprland = "0.4.0-beta.3"
-tokio = { version = "1.54.1", features = ["rt", "sync"] }
+serde_json = "1.0.154"
 mlua = { version = "0.12.3", features = ["lua55", "vendored"] }
 notify = "9.0.0"
 # iced_exdevtools 0.19.1 (pulled in by iced_layershell 0.19.1) fails to compile against

@@ -1,34 +1,36 @@
+mod app;
 mod cli;
 mod config;
 mod hyprland;
-mod snow;
+mod render;
+mod sim;
+mod sprites;
 
 use clap::Parser;
-use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
-use iced_layershell::settings::LayerShellSettings;
+use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 
 fn main() -> Result<(), iced_layershell::Error> {
-    let args = cli::Args::parse();
-    let mut config = config::load_config();
-    config::apply_cli_overrides(&mut config, &args);
+    let config = config::load(cli::Args::parse());
 
-    let layer_settings = LayerShellSettings {
-        size: Some((0, 0)),
-        exclusive_zone: -1,
-        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardInteractivity::None,
-        events_transparent: true,
+    iced_layershell::daemon(
+        move || app::boot(config.clone()),
+        "hyprsnow",
+        app::update,
+        app::view,
+    )
+    .style(|_app, _theme| iced::theme::Style {
+        background_color: iced::Color::TRANSPARENT,
+        text_color: iced::Color::WHITE,
+    })
+    .subscription(app::subscription)
+    .settings(Settings {
+        // No surface at startup. The app opens one per monitor once it knows the monitors.
+        layer_settings: LayerShellSettings {
+            start_mode: StartMode::Background,
+            ..Default::default()
+        },
+        antialiasing: false,
         ..Default::default()
-    };
-
-    iced_layershell::application(move || snow::boot(config.clone()), "hyprsnow", snow::update, snow::view)
-        .antialiasing(false)
-        .style(|_state, _theme| iced::theme::Style {
-            background_color: iced::Color::TRANSPARENT,
-            text_color: iced::Color::WHITE,
-        })
-        .subscription(snow::subscription)
-        .layer_settings(layer_settings)
-        .run()
+    })
+    .run()
 }
