@@ -83,4 +83,5 @@ of your windows as you open, close, move, or resize them.
 
 - Hyprland
 - Rust
+- libxkbcommon (build-time, e.g. `libxkbcommon` on Arch, `libxkbcommon-dev` on Debian/Ubuntu)
 
