@@ -20,7 +20,7 @@ pub struct SnowCanvas<'a> {
     pub sprites: &'a Sprites,
     pub piles: &'a canvas::Cache,
     pub config: &'a SnowConfig,
-    pub time: f32,
+    pub time: f64,
     pub scale: f32,
 }
 
@@ -40,14 +40,16 @@ impl SnowCanvas<'_> {
             a: opacity,
         };
 
-        // Snow surface, sampled at the middle of every column and smoothed a little.
+        // Snow surface, sampled at the middle of every column and smoothed a little. Past the
+        // ends there is nothing, or more of the same where a wall holds the snow in.
+        let beyond = |i: usize| if pile.walled() { pile.bins[i] } else { 0.0 };
         let height = |i: usize| {
             let at = |j: usize| if pile.open[j] { pile.bins[j] } else { 0.0 };
-            let before = if i > 0 { at(i - 1) } else { 0.0 };
+            let before = if i > 0 { at(i - 1) } else { beyond(i) };
             let after = if i + 1 < pile.bins.len() {
                 at(i + 1)
             } else {
-                0.0
+                beyond(i)
             };
             0.25 * before + 0.5 * at(i) + 0.25 * after
         };
@@ -65,10 +67,15 @@ impl SnowCanvas<'_> {
                 end += 1;
             }
 
-            // One run of open columns: ground level at both ends, the surface in between,
-            // sampled every other column. Snow slopes are gentle, so that is smooth enough.
+            // One run of open columns: ledge level at both ends unless a wall is there, the
+            // surface in between, sampled every other column. Snow slopes are gentle, so that
+            // is smooth enough.
+            let end_height = |i: usize| if pile.walled() { height(i) } else { 0.0 };
             let mut points = Vec::with_capacity((end - start) / 2 + 3);
-            points.push(Point::new(pile.x + start as f32 * BIN, pile.y));
+            points.push(Point::new(
+                pile.x + start as f32 * BIN,
+                pile.y - end_height(start),
+            ));
             for i in (start..end).step_by(2) {
                 let (x, surface) = if i + 1 < end {
                     ((i + 1) as f32 * BIN, (height(i) + height(i + 1)) / 2.0)
@@ -79,7 +86,7 @@ impl SnowCanvas<'_> {
             }
             points.push(Point::new(
                 (pile.x + end as f32 * BIN).min(pile.x + pile.width),
-                pile.y,
+                pile.y - end_height(end - 1),
             ));
 
             for pair in points.windows(2) {
@@ -150,11 +157,11 @@ impl SnowCanvas<'_> {
         const SPACING: f32 = 56.0;
         let cells = (pile.width / SPACING).ceil() as usize;
         for cell in 0..cells {
-            let seed = cell as f32 * 7.31 + pile.x * 0.013 + pile.y * 0.71;
+            let seed = (cell as f32 * 7.31 + pile.x * 0.013 + pile.y * 0.71) as f64;
             // Each cell lights up for a moment every few seconds, at a new spot each time.
-            let clock = self.time * 0.35 + (noise3(seed, 1.5, 0.5) + 1.0) * 4.0;
+            let clock = self.time * 0.35 + (noise3(seed, 1.5, 0.5) as f64 + 1.0) * 4.0;
             let cycle = clock.floor();
-            let glow = (1.0 - ((clock - cycle) * 6.0 - 1.0).abs()).max(0.0);
+            let glow = (1.0 - ((clock - cycle) as f32 * 6.0 - 1.0).abs()).max(0.0);
             if glow <= 0.0 {
                 continue;
             }

@@ -77,22 +77,26 @@ fn lattice(x: i32, y: i32, z: i32) -> f32 {
 }
 
 /// Smooth value noise in `[-1, 1]`.
-pub fn noise3(x: f32, y: f32, z: f32) -> f32 {
+///
+/// The coordinates are `f64` because one of them is usually the clock, and an `f32` clock
+/// gets too coarse to animate with after a few days of uptime.
+pub fn noise3(x: f64, y: f64, z: f64) -> f32 {
     let (xf, yf, zf) = (x.floor(), y.floor(), z.floor());
-    let (xi, yi, zi) = (xf as i32, yf as i32, zf as i32);
-    let fade = |t: f32| t * t * (3.0 - 2.0 * t);
+    // Going through i64 makes far-out coordinates wrap around instead of sticking at the end.
+    let (xi, yi, zi) = (xf as i64 as i32, yf as i64 as i32, zf as i64 as i32);
+    let (xj, yj) = (xi.wrapping_add(1), yi.wrapping_add(1));
+    let fade = |t: f64| {
+        let t = t as f32;
+        t * t * (3.0 - 2.0 * t)
+    };
     let (u, v, w) = (fade(x - xf), fade(y - yf), fade(z - zf));
 
-    let plane = |dz: i32| {
-        let a = lerp(lattice(xi, yi, zi + dz), lattice(xi + 1, yi, zi + dz), u);
-        let b = lerp(
-            lattice(xi, yi + 1, zi + dz),
-            lattice(xi + 1, yi + 1, zi + dz),
-            u,
-        );
+    let plane = |z: i32| {
+        let a = lerp(lattice(xi, yi, z), lattice(xj, yi, z), u);
+        let b = lerp(lattice(xi, yj, z), lattice(xj, yj, z), u);
         lerp(a, b, v)
     };
-    lerp(plane(0), plane(1), w)
+    lerp(plane(zi), plane(zi.wrapping_add(1)), w)
 }
 
 /// The air the flakes fall through: a steady breeze, slow gusts that sweep across the screen,
@@ -112,7 +116,8 @@ impl Wind {
         }
     }
 
-    fn at(&self, x: f32, y: f32, t: f32) -> (f32, f32) {
+    fn at(&self, x: f32, y: f32, t: f64) -> (f32, f32) {
+        let (x, y) = (x as f64, y as f64);
         let mut wx = self.base;
         let mut wy = 0.0;
 
@@ -267,13 +272,22 @@ impl Pile {
         self.bin_at(x).is_some_and(|i| self.open[i])
     }
 
+    /// The ground ends at the screen edges, which hold the snow in like walls. A window ledge
+    /// ends in a drop.
+    pub fn walled(&self) -> bool {
+        self.key == PileKey::Ground
+    }
+
     /// Height of the snow surface above the ledge at `x`.
     pub fn height_at(&self, x: f32) -> f32 {
         let pos = (x - self.x) / BIN - 0.5;
         let i = pos.floor();
         let t = pos - i;
+        let last = self.bins.len() - 1;
         let sample = |i: f32| {
-            if i < 0.0 {
+            if self.walled() {
+                self.bins[(i.max(0.0) as usize).min(last)]
+            } else if i < 0.0 {
                 0.0
             } else {
                 self.bins.get(i as usize).copied().unwrap_or(0.0)
@@ -308,7 +322,7 @@ impl Pile {
     }
 
     /// Grows, melts and settles the pile. Returns the x positions where a clump slid off an end.
-    fn update(&mut self, dt: f32, time: f32, growth: f32, melt_time: f32) -> Vec<f32> {
+    fn update(&mut self, dt: f32, time: f64, growth: f32, melt_time: f32) -> Vec<f32> {
         let count = self.bins.len();
         let before: f32 = self.bins.iter().sum();
         for i in 0..count {
@@ -319,7 +333,11 @@ impl Pile {
             let h = self.bins[i];
             let grow = if self.max_height > 0.0 && growth > 0.0 {
                 // Uneven growth keeps the surface from looking ruled.
-                let lump = noise3((self.x + i as f32 * BIN) / 70.0, time * 0.02, self.y * 0.1);
+                let lump = noise3(
+                    (self.x + i as f32 * BIN) as f64 / 70.0,
+                    time * 0.02,
+                    self.y as f64 * 0.1,
+                );
                 growth * (1.0 + 0.4 * lump) * (1.0 - h / self.max_height).max(0.0)
             } else {
                 0.0
@@ -331,9 +349,10 @@ impl Pile {
         let max_step = REPOSE * BIN;
         let slide = (dt * 10.0).min(0.5);
         let smooth = (dt * 0.12).min(0.2);
+        let walled = self.walled();
 
         // An edge sits between column `edge - 1` and column `edge`. Columns that are closed or
-        // outside the pile are a drop: snow pushed there falls off.
+        // outside the pile are a drop: snow pushed there falls off, unless a wall holds it.
         let mut settle = |bins: &mut [f32], open: &[bool], shed: &mut f32, edge: usize| {
             let left = edge.checked_sub(1).filter(|i| open[*i]);
             let right = (edge < count && open[edge]).then_some(edge);
@@ -347,18 +366,16 @@ impl Pile {
                     bins[a] -= flow;
                     bins[b] += flow;
                 }
-                (Some(i), None) | (None, Some(i)) => {
-                    if bins[i] > max_step {
-                        let flow = (bins[i] - max_step) * 0.5 * slide;
-                        bins[i] -= flow;
-                        *shed += flow * BIN;
-                        if *shed >= CLUMP_AREA {
-                            *shed -= CLUMP_AREA;
-                            slid.push(edge as f32 * BIN);
-                        }
+                (Some(i), None) | (None, Some(i)) if !walled && bins[i] > max_step => {
+                    let flow = (bins[i] - max_step) * 0.5 * slide;
+                    bins[i] -= flow;
+                    *shed += flow * BIN;
+                    if *shed >= CLUMP_AREA {
+                        *shed -= CLUMP_AREA;
+                        slid.push(edge as f32 * BIN);
                     }
                 }
-                (None, None) => {}
+                _ => {}
             }
         };
 
@@ -486,6 +503,19 @@ impl Flake {
         }
     }
 
+    /// True when [`Flake::new`] would make different flakes from the two configs.
+    fn shaped_differently(a: &SnowConfig, b: &SnowConfig) -> bool {
+        let images = |cfg: &SnowConfig| cfg.image_paths.as_ref().map_or(0, Vec::len);
+        a.size_min != b.size_min
+            || a.size_max != b.size_max
+            || a.speed_min != b.speed_min
+            || a.speed_max != b.speed_max
+            || a.drift != b.drift
+            || a.depth != b.depth
+            || a.crystals != b.crystals
+            || images(a) != images(b)
+    }
+
     /// A lump of snow knocked loose from a pile.
     fn clump(rng: &mut Rng, x: f32, y: f32, vx: f32, vy: f32) -> Self {
         let fall = rng.range(170.0, 260.0);
@@ -513,13 +543,20 @@ impl Flake {
         }
     }
 
+    /// Lets go of whatever the flake was resting on.
+    fn release(&mut self) {
+        self.state = State::Falling;
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
     /// How far the flake leans into its sideways motion, in radians.
     pub fn lean(&self) -> f32 {
         (self.vx * 0.004).clamp(-0.5, 0.5)
     }
 
     /// Opacity before the user's `max_opacity` is applied.
-    pub fn opacity(&self, time: f32) -> f32 {
+    pub fn opacity(&self, time: f64) -> f32 {
         let mut opacity = self.alpha * self.fade.clamp(0.0, 1.0);
         if let State::Landed { age, .. } = self.state {
             opacity *= 1.0 - age.clamp(0.0, 1.0);
@@ -527,7 +564,8 @@ impl Flake {
         if self.life.is_finite() {
             opacity *= (self.life / 0.6).clamp(0.0, 1.0);
         } else {
-            opacity *= 0.88 + 0.12 * (time * self.twinkle + self.phase).sin();
+            let twinkle = (time * self.twinkle as f64 + self.phase as f64).sin();
+            opacity *= 0.88 + 0.12 * twinkle as f32;
         }
         opacity
     }
@@ -545,18 +583,18 @@ impl Flake {
     fn advance(
         &mut self,
         dt: f32,
-        time: f32,
+        time: f64,
         origin: (f32, f32),
         wind: &Wind,
         cursor: Option<Cursor>,
     ) {
         let (wx, wy) = wind.at(origin.0 + self.x, origin.1 + self.y, time);
-        let swing = self.phase + time * self.sway_rate;
-        let flutter = self.sway * (swing.sin() + 0.4 * (2.3 * swing + 1.3).sin());
+        let swing = self.phase as f64 + time * self.sway_rate as f64;
+        let flutter = self.sway * (swing.sin() + 0.4 * (2.3 * swing + 1.3).sin()) as f32;
 
         // A flake swings like a falling leaf: it slows at the ends of each swing.
         let target_vx = wx * self.parallax + flutter;
-        let target_vy = self.fall * (1.0 - 0.15 * (2.0 * swing).cos()) + wy * self.parallax;
+        let target_vy = self.fall * (1.0 - 0.15 * (2.0 * swing).cos() as f32) + wy * self.parallax;
         let follow = 1.0 - (-dt / self.inertia).exp();
         self.vx += (target_vx - self.vx) * follow;
         self.vy += (target_vy - self.vy) * follow;
@@ -705,13 +743,17 @@ impl Scene {
         );
     }
 
-    /// Re-rolls every flake for a changed config, keeping them where they are.
-    pub fn apply_config(&mut self, cfg: &SnowConfig) {
-        for flake in &mut self.flakes {
-            let (x, y) = (flake.x, flake.y);
-            *flake = Flake::new(&mut self.rng, cfg);
-            flake.x = x;
-            flake.y = y;
+    /// Adapts the scene to a changed config. Flakes are only re-rolled when a setting that
+    /// shapes them changed, and then they stay where they are.
+    pub fn apply_config(&mut self, old: &SnowConfig, cfg: &SnowConfig) {
+        if Flake::shaped_differently(old, cfg) {
+            for flake in &mut self.flakes {
+                let (x, y, state) = (flake.x, flake.y, flake.state);
+                *flake = Flake::new(&mut self.rng, cfg);
+                flake.x = x;
+                flake.y = y;
+                flake.state = state;
+            }
         }
         self.populate(cfg);
         for pile in &mut self.piles {
@@ -856,6 +898,12 @@ impl Scene {
                 self.avalanche(index, dx, dy);
             }
             self.piles[index].bins.fill(0.0);
+            // Flakes that had just settled on it fall too, instead of riding along.
+            for flake in &mut self.flakes {
+                if matches!(flake.state, State::Landed { key: on, .. } if on == key) {
+                    flake.release();
+                }
+            }
         }
 
         let pile = &mut self.piles[index];
@@ -895,7 +943,7 @@ impl Scene {
     }
 
     /// Advances the scene by `dt` seconds. `cursor` is in global coordinates.
-    pub fn step(&mut self, dt: f32, time: f32, cfg: &SnowConfig, cursor: Option<Cursor>) {
+    pub fn step(&mut self, dt: f32, time: f64, cfg: &SnowConfig, cursor: Option<Cursor>) {
         let target = if self.shown { 1.0 } else { 0.0 };
         let fade = dt / 0.6;
         self.visibility += (target - self.visibility).clamp(-fade, fade);
@@ -972,9 +1020,7 @@ impl Scene {
                         .filter(|pile| pile.is_open_at(pile.x + offset));
                     let Some(pile) = pile else {
                         // The ledge left. Start falling again from here.
-                        flake.state = State::Falling;
-                        flake.vx = 0.0;
-                        flake.vy = 0.0;
+                        flake.release();
                         continue;
                     };
                     flake.x = pile.x + offset;
@@ -1103,9 +1149,33 @@ mod tests {
         assert_eq!(big.flakes.len(), 800);
 
         let mut shrinking = scene(&cfg);
+        let old = cfg.clone();
         cfg.intensity = 1;
-        shrinking.apply_config(&cfg);
+        shrinking.apply_config(&old, &cfg);
         assert_eq!(shrinking.flakes.len(), 50);
+    }
+
+    #[test]
+    fn only_flake_settings_reroll_the_flakes() {
+        let old = SnowConfig::default();
+        let mut scene = scene(&old);
+        let radii = |scene: &Scene| scene.flakes.iter().map(|f| f.radius).collect::<Vec<_>>();
+        let before = radii(&scene);
+
+        let unrelated = SnowConfig {
+            fps: 30,
+            wind: 40.0,
+            ..old.clone()
+        };
+        scene.apply_config(&old, &unrelated);
+        assert_eq!(radii(&scene), before);
+
+        let bigger = SnowConfig {
+            size_max: 9.0,
+            ..unrelated.clone()
+        };
+        scene.apply_config(&unrelated, &bigger);
+        assert_ne!(radii(&scene), before);
     }
 
     #[test]
@@ -1135,7 +1205,7 @@ mod tests {
             radius: 90.0,
         };
         for frame in 0..3000 {
-            scene.step(1.0 / 60.0, frame as f32 / 60.0, &cfg, Some(cursor));
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, Some(cursor));
         }
         for flake in &scene.flakes {
             assert!(flake.x.is_finite() && flake.y.is_finite());
@@ -1151,7 +1221,7 @@ mod tests {
         let windows = [window(1, 200.0, 400.0, 800.0, 300.0)];
         scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
         for frame in 0..(60 * 240) {
-            scene.step(1.0 / 60.0, frame as f32 / 60.0, &cfg, None);
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
         }
         let pile = scene
             .piles
@@ -1176,7 +1246,7 @@ mod tests {
         };
         let mut scene = scene(&cfg);
         for frame in 0..(60 * 30) {
-            scene.step(1.0 / 60.0, frame as f32 / 60.0, &cfg, None);
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
         }
         assert!(scene.piles.iter().all(Pile::is_empty));
     }
@@ -1214,6 +1284,54 @@ mod tests {
             .unwrap();
         assert!(pile.is_empty());
         assert!(scene.debris.len() > 50);
+    }
+
+    #[test]
+    fn settled_flakes_do_not_ride_a_moving_window() {
+        let cfg = SnowConfig::default();
+        let mut scene = scene(&cfg);
+        scene.set_windows(
+            &[window(1, 200.0, 400.0, 800.0, 300.0)],
+            &[1],
+            Decor::default(),
+            0.0,
+            &cfg,
+        );
+        scene.flakes[0].x = 500.0;
+        scene.flakes[0].y = 399.0;
+        scene.flakes[0].state = State::Landed {
+            key: PileKey::Window(1),
+            offset: 300.0,
+            age: 0.0,
+        };
+
+        scene.set_windows(
+            &[window(1, 1000.0, 400.0, 800.0, 300.0)],
+            &[1],
+            Decor::default(),
+            0.0,
+            &cfg,
+        );
+        scene.step(1.0 / 60.0, 0.0, &cfg, None);
+        assert_eq!(scene.flakes[0].state, State::Falling);
+        assert!((scene.flakes[0].x - 500.0).abs() < 5.0);
+    }
+
+    #[test]
+    fn ground_snow_reaches_the_screen_edges() {
+        let cfg = SnowConfig::default();
+        let mut scene = scene(&cfg);
+        scene.piles[0].bins.fill(10.0);
+        for frame in 0..600 {
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
+        }
+        let ground = &scene.piles[0];
+        assert_eq!(ground.key, PileKey::Ground);
+        let last = ground.bins.len() - 1;
+        assert!(ground.bins[0] > 8.0 && ground.bins[last] > 8.0);
+        assert!(ground.height_at(0.0) > 8.0 && ground.height_at(scene.width - 0.1) > 8.0);
+        // Nothing slid off the ends.
+        assert!(scene.debris.is_empty());
     }
 
     #[test]
@@ -1267,7 +1385,7 @@ mod tests {
             radius: 80.0,
         };
         for frame in 0..1200 {
-            scene.step(1.0 / 60.0, frame as f32 / 60.0, &cfg, Some(cursor));
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, Some(cursor));
             if frame < 120 {
                 continue;
             }
@@ -1310,7 +1428,7 @@ mod tests {
                 vy: 0.0,
                 radius: 80.0,
             };
-            scene.step(1.0 / 60.0, frame as f32 / 60.0, &cfg, Some(cursor));
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, Some(cursor));
         }
 
         let pile = scene
@@ -1385,10 +1503,30 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_stays_smooth_after_weeks_of_uptime() {
+        // An f32 clock stops advancing at 60 fps long before this.
+        let start = 5_000_000.0;
+        let mut previous = noise3(start * 0.11, 0.3, 3.7);
+        let mut travelled = 0.0;
+        for frame in 1..600 {
+            let value = noise3((start + frame as f64 / 60.0) * 0.11, 0.3, 3.7);
+            assert!((value - previous).abs() < 0.02);
+            travelled += (value - previous).abs();
+            previous = value;
+        }
+        assert!(travelled > 0.1, "the noise barely moved: {travelled}");
+
+        let cfg = SnowConfig::default();
+        let flake = Flake::new(&mut Rng::new(3), &cfg);
+        let step = (flake.opacity(start) - flake.opacity(start + 1.0 / 60.0)).abs();
+        assert!(step > 0.0 && step < 0.02, "twinkle moved by {step}");
+    }
+
+    #[test]
     fn noise_is_bounded_and_smooth() {
         let mut previous = noise3(0.0, 0.3, 0.7);
         for i in 1..2000 {
-            let value = noise3(i as f32 * 0.01, 0.3, 0.7);
+            let value = noise3(i as f64 * 0.01, 0.3, 0.7);
             assert!((-1.0..=1.0).contains(&value));
             assert!((value - previous).abs() < 0.08);
             previous = value;

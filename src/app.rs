@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 const MAX_STEP: f32 = 0.05;
 /// How often the slowly changing snow piles are redrawn, at most.
 const PILE_REDRAW: Duration = Duration::from_millis(250);
+/// Pointer samples further apart than this say nothing about how fast the pointer is moving:
+/// it was not being followed in between. A resting pointer is sampled every 200 ms.
+const POINTER_GAP: Duration = Duration::from_millis(500);
+/// How often a surface that opened on the wrong monitor is opened again before giving up.
+const REOPEN_ATTEMPTS: u8 = 3;
 
 struct Output {
     name: String,
@@ -28,6 +33,9 @@ struct Output {
     scale: f32,
     piles: canvas::Cache,
     piles_drawn: Instant,
+    /// The compositor has set the surface up, so Hyprland lists it.
+    opened: bool,
+    reopened: u8,
 }
 
 /// Turns pointer samples, which arrive slower than frames, into a position and a velocity.
@@ -41,19 +49,33 @@ struct Pointer {
 
 impl Pointer {
     fn update(&mut self, now: Instant) -> Option<(f32, f32, f32, f32)> {
-        let (sample, x, y) = hyprland::cursor()?;
+        self.feed(now, hyprland::cursor()?)
+    }
+
+    /// Takes the latest sample, which may be one it has already seen.
+    fn feed(
+        &mut self,
+        now: Instant,
+        (sample, x, y): (u32, f32, f32),
+    ) -> Option<(f32, f32, f32, f32)> {
         if sample != self.sample {
-            if let Some(seen) = self.seen {
-                let elapsed = now.duration_since(seen).as_secs_f32().clamp(0.005, 0.25);
-                let fresh = (
-                    (x - self.position.0) / elapsed,
-                    (y - self.position.1) / elapsed,
-                );
-                self.velocity = (
-                    self.velocity.0 * 0.4 + fresh.0 * 0.6,
-                    self.velocity.1 * 0.4 + fresh.1 * 0.6,
-                );
-            }
+            let gap = self.seen.map(|seen| now.duration_since(seen));
+            self.velocity = match gap {
+                Some(gap) if gap <= POINTER_GAP => {
+                    let elapsed = gap.as_secs_f32().max(0.005);
+                    let fresh = (
+                        (x - self.position.0) / elapsed,
+                        (y - self.position.1) / elapsed,
+                    );
+                    (
+                        self.velocity.0 * 0.4 + fresh.0 * 0.6,
+                        self.velocity.1 * 0.4 + fresh.1 * 0.6,
+                    )
+                }
+                // The first sample, or the first after a pause. Wherever the pointer went
+                // in the meantime, it did not get there in one sweep.
+                _ => (0.0, 0.0),
+            };
             self.sample = sample;
             self.position = (x, y);
             self.seen = Some(now);
@@ -80,7 +102,8 @@ pub struct App {
     world: World,
     pointer: Pointer,
     last_tick: Instant,
-    time: f32,
+    /// Seconds of animation so far. An `f32` would run out of precision within days.
+    time: f64,
     seed: u64,
 }
 
@@ -90,6 +113,7 @@ pub enum Message {
     Tick(Instant),
     World(World),
     Config(Box<SnowConfig>),
+    Opened(window::Id, Size),
     Resized(window::Id, Size),
     Closed(window::Id),
 }
@@ -114,6 +138,11 @@ pub fn boot(config: SnowConfig) -> (App, Task<Message>) {
 }
 
 impl App {
+    /// True while any monitor has snow to draw.
+    fn animating(&self) -> bool {
+        self.outputs.iter().any(|output| output.scene.active())
+    }
+
     fn wants(&self, monitor: &MonitorInfo) -> bool {
         self.config.monitors.is_empty() || self.config.monitors.contains(&monitor.name)
     }
@@ -138,7 +167,7 @@ impl App {
                 OutputOption::OutputName(monitor.name.clone())
             },
             events_transparent: true,
-            namespace: Some("hyprsnow".to_string()),
+            namespace: Some(hyprland::NAMESPACE.to_string()),
         }
     }
 
@@ -185,6 +214,8 @@ impl App {
                         scale: monitor.scale,
                         piles: canvas::Cache::new(),
                         piles_drawn: Instant::now(),
+                        opened: false,
+                        reopened: 0,
                     });
                     let settings = self.surface_settings(monitor);
                     tasks.push(Task::done(Message::NewLayerShell { settings, id }));
@@ -207,6 +238,60 @@ impl App {
             );
         }
 
+        tasks.push(self.reopen_misplaced());
+        Task::batch(tasks)
+    }
+
+    /// Moves surfaces that opened on the wrong monitor.
+    ///
+    /// A surface is asked for by output name, and the layer shell library resolves the name
+    /// from what the compositor has told it so far. For a monitor plugged in a moment ago that
+    /// can be nothing yet, and then the compositor puts the surface on the focused monitor.
+    /// Hyprland lists where our surfaces really are, so this notices and asks again.
+    fn reopen_misplaced(&mut self) -> Task<Message> {
+        let owned = |name: &str| self.outputs.iter().filter(|o| o.name == name).count();
+        let stray = self
+            .world
+            .monitors
+            .iter()
+            .any(|monitor| monitor.surfaces as usize > owned(&monitor.name));
+        if !stray {
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+        for index in 0..self.outputs.len() {
+            let output = &self.outputs[index];
+            let Some(monitor) = self
+                .world
+                .monitors
+                .iter()
+                .find(|monitor| monitor.name == output.name)
+            else {
+                continue;
+            };
+            if !output.opened || monitor.surfaces > 0 {
+                continue;
+            }
+            if output.reopened >= REOPEN_ATTEMPTS {
+                continue;
+            }
+            let settings = self.surface_settings(monitor);
+            let output = &mut self.outputs[index];
+            let id = window::Id::unique();
+            tasks.push(Task::done(Message::RemoveWindow(output.id)));
+            tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+            output.id = id;
+            output.opened = false;
+            output.reopened += 1;
+            output.piles.clear();
+            if output.reopened == REOPEN_ATTEMPTS {
+                eprintln!(
+                    "hyprsnow: The snow for {} keeps opening on another monitor",
+                    output.name
+                );
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -226,7 +311,7 @@ impl App {
             }
         }
         for output in &mut self.outputs {
-            output.scene.apply_config(&self.config);
+            output.scene.apply_config(&old, &self.config);
         }
         tasks.push(self.sync_outputs());
         Task::batch(tasks)
@@ -241,7 +326,7 @@ impl App {
         if dt <= 0.0 {
             return;
         }
-        self.time += dt;
+        self.time += dt as f64;
 
         let cursor = self
             .config
@@ -257,7 +342,14 @@ impl App {
             });
 
         for output in &mut self.outputs {
-            let fading = output.scene.visibility > 0.0 && output.scene.visibility < 1.0;
+            // Piles fade with the scene and when they come back into view. Both are checked
+            // before the step so that the frame which completes a fade is drawn as well.
+            let scene = &output.scene;
+            let fading = (scene.visibility > 0.0 && scene.visibility < 1.0)
+                || scene
+                    .piles
+                    .iter()
+                    .any(|pile| pile.present && pile.reveal < 1.0);
             output.scene.step(dt, self.time, &self.config, cursor);
 
             let due = now.saturating_duration_since(output.piles_drawn) >= PILE_REDRAW;
@@ -271,6 +363,13 @@ impl App {
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
+    let task = handle(app, message);
+    // Any message can show or hide a scene, and the watcher rests while none is showing.
+    hyprland::set_animating(app.animating());
+    task
+}
+
+fn handle(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Tick(now) => {
             app.tick(now);
@@ -281,6 +380,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.sync_outputs()
         }
         Message::Config(config) => app.apply_config(*config),
+        Message::Opened(id, size) => {
+            if let Some(output) = app.outputs.iter_mut().find(|output| output.id == id) {
+                output.opened = true;
+                output.scene.resize(size.width, size.height, &app.config);
+                output.piles.clear();
+            }
+            // The world we already have may show that it opened in the wrong place.
+            app.reopen_misplaced()
+        }
         Message::Resized(id, size) => {
             // The compositor has the last word on how big the surface is.
             if let Some(output) = app.outputs.iter_mut().find(|output| output.id == id) {
@@ -325,9 +433,8 @@ fn config_messages() -> impl iced::futures::Stream<Item = Message> {
 
 fn window_messages(event: Event, _status: iced::event::Status, id: window::Id) -> Option<Message> {
     match event {
-        Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-            Some(Message::Resized(id, size))
-        }
+        Event::Window(window::Event::Opened { size, .. }) => Some(Message::Opened(id, size)),
+        Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
         Event::Window(window::Event::Closed) => Some(Message::Closed(id)),
         _ => None,
     }
@@ -342,7 +449,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
 
     // With every monitor hidden behind a fullscreen window there is nothing to animate, and the
     // process sleeps until Hyprland reports a change.
-    if app.outputs.iter().any(|output| output.scene.active()) {
+    if app.animating() {
         subscriptions.push(match app.config.fps {
             0 => window::frames().map(Message::Tick),
             fps => iced::time::every(Duration::from_secs_f64(1.0 / fps as f64)).map(Message::Tick),
@@ -350,4 +457,42 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     }
 
     Subscription::batch(subscriptions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_speed_follows_steady_samples() {
+        let start = Instant::now();
+        let mut pointer = Pointer::default();
+        let mut speed = 0.0;
+        for step in 1..=20u32 {
+            let now = start + Duration::from_millis(33) * step;
+            let (_, _, vx, _) = pointer.feed(now, (step, step as f32 * 10.0, 0.0)).unwrap();
+            speed = vx;
+        }
+        // 10 px every 33 ms.
+        assert!((speed - 303.0).abs() < 5.0, "measured {speed}");
+    }
+
+    #[test]
+    fn a_jump_during_a_pause_is_not_a_fling() {
+        let start = Instant::now();
+        let mut pointer = Pointer::default();
+        pointer.feed(start, (1, 100.0, 100.0));
+        pointer.feed(start + Duration::from_millis(33), (2, 110.0, 100.0));
+
+        // Nobody looked for ten minutes, and the pointer is somewhere else now.
+        let later = start + Duration::from_secs(600);
+        let (x, _, vx, vy) = pointer.feed(later, (3, 1100.0, 100.0)).unwrap();
+        assert_eq!((x, vx, vy), (1100.0, 0.0, 0.0));
+
+        // Resting there, sampled at the idle rate, it stays still.
+        let (_, _, vx, _) = pointer
+            .feed(later + Duration::from_millis(200), (4, 1100.0, 100.0))
+            .unwrap();
+        assert_eq!(vx, 0.0);
+    }
 }

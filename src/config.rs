@@ -1,9 +1,9 @@
 use crate::cli::Args;
-use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use mlua::{Lua, Value};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -193,6 +193,9 @@ fn config_path() -> PathBuf {
 /// keeps winning after a hot reload.
 static OVERRIDES: OnceLock<Args> = OnceLock::new();
 
+/// The config [`load`] returned, for the watcher to compare the first reload against.
+static STARTUP: OnceLock<SnowConfig> = OnceLock::new();
+
 /// Loads the config at startup. Falls back to defaults if the file is missing or invalid.
 pub fn load(args: Args) -> SnowConfig {
     let args = OVERRIDES.get_or_init(|| args);
@@ -218,6 +221,7 @@ pub fn load(args: Args) -> SnowConfig {
 
     apply_cli_overrides(&mut config, args);
     warn_about_missing_images(&config);
+    let _ = STARTUP.set(config.clone());
     config
 }
 
@@ -429,28 +433,38 @@ fn apply_cli_overrides(config: &mut SnowConfig, args: &Args) {
     *config = config.clone().sanitized();
 }
 
-fn watch(output: UnboundedSender<SnowConfig>) {
-    let path = config_path();
-    let Some(directory) = path
-        .parent()
-        .filter(|dir| dir.is_dir())
-        .map(Path::to_path_buf)
-    else {
+/// Where the config file really is, when it is a symlink into another directory.
+fn link_target(path: &Path) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(path).ok()?;
+    let directory = std::fs::canonicalize(path.parent()?).ok()?;
+    (target.parent() != Some(directory.as_path())).then_some(target)
+}
+
+/// Calls `emit` with the new config every time the file at `path` changes it from `current`,
+/// until `emit` returns false.
+fn watch(path: PathBuf, mut current: Option<SnowConfig>, mut emit: impl FnMut(SnowConfig) -> bool) {
+    let Some(directory) = path.parent().filter(|dir| dir.is_dir()) else {
         eprintln!(
             "hyprsnow: {} does not exist, hot reload disabled",
-            config_dir().display()
+            path.parent().unwrap_or(&path).display()
         );
         return;
     };
 
+    // Dotfile managers put a symlink in the config directory. Edits then happen where the link
+    // points and the config directory hears nothing of them, so that place is watched as well.
+    let mut target = link_target(&path);
+    let shared_target = Arc::new(Mutex::new(target.clone()));
+
     let (touched, touches) = mpsc::channel();
+    let event_target = Arc::clone(&shared_target);
     let mut watcher = match notify::recommended_watcher(move |result: Result<Event, _>| {
         let Ok(event) = result else { return };
         let relevant = matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
-        let ours = event
-            .paths
-            .iter()
-            .any(|p| p.file_name() == Some(CONFIG_FILE.as_ref()));
+        let target = event_target.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = event.paths.iter().any(|p| {
+            p.file_name() == Some(CONFIG_FILE.as_ref()) || Some(p.as_path()) == target.as_deref()
+        });
         if relevant && ours {
             let _ = touched.send(());
         }
@@ -463,15 +477,34 @@ fn watch(output: UnboundedSender<SnowConfig>) {
     };
 
     // Watch the directory, not the file: editors replace the file when they save.
-    if let Err(e) = watcher.watch(&directory, RecursiveMode::NonRecursive) {
+    if let Err(e) = watcher.watch(directory, RecursiveMode::NonRecursive) {
         eprintln!("hyprsnow: Failed to watch {}: {e}", directory.display());
         return;
     }
+    let watch_target = |watcher: &mut notify::RecommendedWatcher, target: &Option<PathBuf>| {
+        let Some(parent) = target.as_deref().and_then(Path::parent) else {
+            return;
+        };
+        if let Err(e) = watcher.watch(parent, RecursiveMode::NonRecursive) {
+            eprintln!("hyprsnow: Failed to watch {}: {e}", parent.display());
+        }
+    };
+    watch_target(&mut watcher, &target);
 
-    let mut current: Option<SnowConfig> = None;
     while touches.recv().is_ok() {
         // A save is several writes. Wait until the file has been quiet for a moment.
         while touches.recv_timeout(Duration::from_millis(80)).is_ok() {}
+
+        // The link may have appeared, gone, or been pointed somewhere else.
+        let new_target = link_target(&path);
+        if new_target != target {
+            if let Some(old) = target.as_deref().and_then(Path::parent) {
+                let _ = watcher.unwatch(old);
+            }
+            watch_target(&mut watcher, &new_target);
+            *shared_target.lock().unwrap_or_else(|e| e.into_inner()) = new_target.clone();
+            target = new_target;
+        }
 
         // On error, keep the current config instead of resetting to defaults.
         let mut config = match load_config_file(&path) {
@@ -490,7 +523,7 @@ fn watch(output: UnboundedSender<SnowConfig>) {
         eprintln!("hyprsnow: Config reloaded");
         warn_about_missing_images(&config);
         current = Some(config.clone());
-        if output.unbounded_send(config).is_err() {
+        if !emit(config) {
             return;
         }
     }
@@ -499,7 +532,14 @@ fn watch(output: UnboundedSender<SnowConfig>) {
 /// A stream with the new config every time the config file changes.
 pub fn changes() -> UnboundedReceiver<SnowConfig> {
     let (sender, receiver) = unbounded();
-    thread::spawn(move || watch(sender));
+    // Start from what the app is running with, so that a save which changes nothing is not
+    // taken for a change.
+    let current = STARTUP.get().cloned();
+    thread::spawn(move || {
+        watch(config_path(), current, move |config| {
+            sender.unbounded_send(config).is_ok()
+        })
+    });
     receiver
 }
 
@@ -584,6 +624,32 @@ mod tests {
     fn empty_image_paths_is_none() {
         let config = parse("return { image_paths = {} }").unwrap();
         assert_eq!(config.image_paths, None);
+    }
+
+    #[test]
+    fn a_symlinked_config_reloads_and_an_unchanged_save_does_not() {
+        let root = std::env::temp_dir().join(format!("hyprsnow-test-{}", std::process::id()));
+        let (config_dir, dotfiles) = (root.join("config"), root.join("dotfiles"));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let real = dotfiles.join("snow.lua");
+        let link = config_dir.join(CONFIG_FILE);
+        std::fs::write(&real, "return { intensity = 2 }").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let current = load_config_file(&link).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || watch(link, Some(current), move |c| sender.send(c).is_ok()));
+        thread::sleep(Duration::from_millis(300));
+
+        std::fs::write(&real, "return { intensity = 2 }").unwrap();
+        assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
+
+        std::fs::write(&real, "return { intensity = 7 }").unwrap();
+        let reloaded = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reloaded.intensity, 7);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
