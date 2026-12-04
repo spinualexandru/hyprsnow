@@ -73,6 +73,8 @@ pub struct SnowConfig {
     pub pile_height: f32,
     /// Seconds for lying snow to melt to about a third once it stops being fed.
     pub melt_time: f32,
+    /// Let flakes land on windows. Off, they fall past them and only settle on the ground.
+    pub window_collision: bool,
     /// Let the pointer push flakes around and knock snow off ledges.
     pub cursor: bool,
     pub cursor_radius: f32,
@@ -104,6 +106,7 @@ impl Default for SnowConfig {
             color: [255, 255, 255],
             pile_height: 12.0,
             melt_time: 300.0,
+            window_collision: true,
             cursor: true,
             cursor_radius: 80.0,
             fps: 60,
@@ -166,6 +169,7 @@ const KNOWN_KEYS: &[&str] = &[
     "color",
     "pile_height",
     "melt_time",
+    "window_collision",
     "cursor",
     "cursor_radius",
     "fps",
@@ -377,6 +381,7 @@ fn parse_config(source: &str, chunk_name: &str) -> Result<SnowConfig, String> {
         color,
         pile_height: get_float("pile_height", defaults.pile_height)?,
         melt_time: get_float("melt_time", defaults.melt_time)?,
+        window_collision: get_bool("window_collision", defaults.window_collision)?,
         cursor: get_bool("cursor", defaults.cursor)?,
         cursor_radius: get_float("cursor_radius", defaults.cursor_radius)?,
         fps,
@@ -425,6 +430,9 @@ fn apply_cli_overrides(config: &mut SnowConfig, args: &Args) {
     }
     if args.no_cursor {
         config.cursor = false;
+    }
+    if args.no_window_collision {
+        config.window_collision = false;
     }
     if args.show_on_fullscreen {
         config.show_on_fullscreen = true;
@@ -650,6 +658,14 @@ mod tests {
         assert_eq!(reloaded.intensity, 7);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn window_collision_can_be_turned_off() {
+        assert!(SnowConfig::default().window_collision);
+        let config = parse("return { window_collision = false }").unwrap();
+        assert!(!config.window_collision);
+        assert!(parse(r#"return { window_collision = "no" }"#).is_err());
     }
 
     #[test]

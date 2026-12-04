@@ -12,7 +12,8 @@ https://github.com/user-attachments/assets/2a56d889-c336-48d6-a13f-fba55e9aadbb
 - **Wind.** Each flake flutters on its own, and all of them follow gusts that sweep across the screen and small eddies
   that make them wander. You can add a steady wind on top.
 - **Accumulation.** Snow builds up on the top edge of every visible window and on the ground. It slumps when it gets too
-  steep, melts slowly, and falls off when the window moves or closes.
+  steep, melts slowly, and falls off when the window moves or closes. Set `window_collision = false` to let the snow
+  fall past windows and only pile up on the ground.
 - **Pointer.** Flakes steer around the mouse pointer, and sweeping the pointer through lying snow knocks it off.
 - **Monitors.** Every monitor gets its own snow, at its own scale. Monitors can be plugged in and out while it runs.
 - **Fullscreen.** The snow fades out on a monitor that shows a fullscreen window, and comes back afterwards. With every
@@ -73,6 +74,7 @@ for example `pile_height` is `--pile-height`.
 | `max_opacity`        | `--max-opacity <0-1>`     | `1.0`       | Opacity of the brightest flakes. 0.0 = invisible, 1.0 = solid.                          |
 | `pile_height`        | `--pile-height <float>`   | `12.0`      | How high snow piles up on a window, in pixels. 0 turns accumulation off.                |
 | `melt_time`          | `--melt-time <seconds>`   | `300.0`     | How long lying snow takes to melt. Lower values keep the piles thinner.                 |
+| `window_collision`   | `--no-window-collision`   | `true`      | Let snow land on windows. Off, it falls past them and only settles on the ground.       |
 | `cursor`             | `--no-cursor`             | `true`      | Let the mouse pointer push flakes around and knock snow off.                            |
 | `cursor_radius`      |                           | `80.0`      | How far from the pointer flakes react, in pixels.                                       |
 | `fps`                | `--fps <int>`             | `60`        | Frames per second. 0 follows the refresh rate of the monitor.                           |
@@ -144,9 +146,9 @@ table, and replace the repeated `image_path = ...` lines with a single `image_pa
 hyprsnow reads the monitors and windows from Hyprland's IPC sockets. It reacts to Hyprland's events, and also checks a
 few times a second, so it keeps up when you drag or resize a window with the mouse.
 
-Snow settles on the part of a window's top edge that you can actually see. An edge that is covered by a floating window
-or sits on a hidden workspace collects nothing, but keeps the snow it already had for when it comes back. The ledge
-follows your `general:border_size` and `decoration:rounding`.
+Unless `window_collision` is off, snow settles on the part of a window's top edge that you can actually see. An edge
+that is covered by a floating window or sits on a hidden workspace collects nothing, but keeps the snow it already had
+for when it comes back. The ledge follows your `general:border_size` and `decoration:rounding`.
 
 On a compositor other than Hyprland, hyprsnow still snows on the active output and piles snow at the bottom of the
 screen, as long as the compositor supports the layer shell protocol. There are no window ledges, no pointer effects and

@@ -82,6 +82,10 @@ pub struct Args {
     #[arg(long)]
     pub no_cursor: bool,
 
+    /// Let snow fall past windows instead of landing on them
+    #[arg(long)]
+    pub no_window_collision: bool,
+
     /// Keep snowing over fullscreen windows
     #[arg(long)]
     pub show_on_fullscreen: bool,

@@ -803,6 +803,9 @@ impl Scene {
     ///
     /// `windows` are the visible windows in global coordinates, `alive` the ids of every window
     /// that still exists, including the ones on hidden workspaces.
+    ///
+    /// With `window_collision` off there are no window ledges, and the snow already lying on
+    /// windows falls off as if they had closed.
     pub fn set_windows(
         &mut self,
         windows: &[WindowRect],
@@ -811,6 +814,11 @@ impl Scene {
         ground_lift: f32,
         cfg: &SnowConfig,
     ) {
+        let (windows, alive) = if cfg.window_collision {
+            (windows, alive)
+        } else {
+            (&[][..], &[][..])
+        };
         self.ground_lift = ground_lift;
         let mut seen = vec![PileKey::Ground];
         self.place_pile(
@@ -1249,6 +1257,56 @@ mod tests {
             scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
         }
         assert!(scene.piles.iter().all(Pile::is_empty));
+    }
+
+    #[test]
+    fn snow_falls_past_windows_without_collision() {
+        let cfg = SnowConfig {
+            window_collision: false,
+            ..SnowConfig::default()
+        };
+        let mut scene = scene(&cfg);
+        let windows = [window(1, 200.0, 400.0, 800.0, 300.0)];
+        scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+        assert!(scene.piles.iter().all(|pile| pile.key == PileKey::Ground));
+        for frame in 0..(60 * 60) {
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
+        }
+        assert!(scene.piles.iter().all(|pile| pile.key == PileKey::Ground));
+        assert!(!scene.piles[0].is_empty(), "the ground still collects snow");
+    }
+
+    #[test]
+    fn turning_collision_off_drops_the_snow_on_windows() {
+        let on = SnowConfig::default();
+        let mut scene = scene(&on);
+        let windows = [window(1, 200.0, 400.0, 800.0, 300.0)];
+        scene.set_windows(&windows, &[1], Decor::default(), 0.0, &on);
+        scene
+            .piles
+            .iter_mut()
+            .find(|pile| pile.key == PileKey::Window(1))
+            .unwrap()
+            .bins
+            .fill(8.0);
+
+        let off = SnowConfig {
+            window_collision: false,
+            ..on.clone()
+        };
+        scene.apply_config(&on, &off);
+        scene.set_windows(&windows, &[1], Decor::default(), 0.0, &off);
+        assert!(scene.piles.iter().all(|pile| pile.key == PileKey::Ground));
+        assert!(!scene.debris.is_empty());
+
+        scene.apply_config(&off, &on);
+        scene.set_windows(&windows, &[1], Decor::default(), 0.0, &on);
+        assert!(
+            scene
+                .piles
+                .iter()
+                .any(|pile| pile.key == PileKey::Window(1) && pile.present)
+        );
     }
 
     #[test]
