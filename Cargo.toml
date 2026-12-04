@@ -1,6 +1,6 @@
 [package]
 name = "hyprsnow"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 authors = ["Alex Spinu"]
 description = "Simple and configurable snow effect for Hyprland"
@@ -13,13 +13,17 @@ license = "MIT"
 
 [dependencies]
 iced = { version = "0.14.0", features = ["canvas", "smol", "image"] }
-iced_layershell = "0.14.0-beta3"
-clap = { version = "4", features = ["derive"] }
-rand = "0.10.0-rc.5"
+iced_layershell = "0.19.1"
+clap = { version = "4.6.10", features = ["derive"] }
+rand = "0.10.4"
 hyprland = "0.4.0-beta.3"
-tokio = { version = "1", features = ["rt", "sync"] }
-hyprlang = { version = "0.3.0", features = ["mutation"] }
-notify = "8.2.0"
+tokio = { version = "1.54.1", features = ["rt", "sync"] }
+hyprlang = { version = "0.5.0", features = ["mutation"] }
+notify = "9.0.0"
+# iced_exdevtools 0.19.1 (pulled in by iced_layershell 0.19.1) fails to compile against
+# winit-core >= 0.31.0-beta.3, where NativeKeyCode became #[non_exhaustive]. Pin until upstream fixes it.
+winit-core = "=0.31.0-beta.2"
+winit-common = "=0.31.0-beta.2"
 
 [[bin]]
 name = "hyprsnow"
