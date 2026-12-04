@@ -3,7 +3,7 @@
 A snow overlay for Wayland/Hyprland. Snowflakes drift down across your screen, get pushed around by the wind, and pile
 up on top of your windows and at the bottom of the screen.
 
-https://github.com/user-attachments/assets/634c215b-2aa7-40e0-9172-222355349400
+https://github.com/user-attachments/assets/2a56d889-c336-48d6-a13f-fba55e9aadbb
 
 ## What it does
 
