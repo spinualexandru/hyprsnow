@@ -9,7 +9,7 @@ use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme};
 use iced_layershell::to_layer_message;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
