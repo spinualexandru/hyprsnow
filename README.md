@@ -55,24 +55,45 @@ hyprsnow [OPTIONS]
 
 ## Configuration
 
-Create `~/.config/hypr/hyprsnow.conf`:
+hyprsnow is configured in Lua, like Hyprland. Create `~/.config/hypr/hyprsnow.lua` and return a table:
 
-```conf
-general {
-    intensity = 5
-    size_min = 2.0
-    size_max = 5.0
-    speed_min = 30.0
-    speed_max = 80.0
-    drift = 20.0
-    max_opacity = 1.0
-    image_path = "/path/to/snowflake/image.png"
-    image_path = "/path/to/snowflake/image2.png"
+```lua
+return {
+    intensity = 5,
+    size_min = 2.0,
+    size_max = 5.0,
+    speed_min = 30.0,
+    speed_max = 80.0,
+    drift = 20.0,
+    max_opacity = 1.0,
+    image_paths = {
+        "/path/to/snowflake/image.png",
+        "/path/to/snowflake/image2.png",
+    },
 }
 ```
 
+All keys are optional. Missing keys use the defaults listed under [Options](#options). The file is plain Lua, so you can
+use variables, loops, `os.getenv`, and so on:
+
+```lua
+local flakes = os.getenv("HOME") .. "/Pictures/flakes"
+
+return {
+    intensity = 4,
+    image_paths = { flakes .. "/small.png", flakes .. "/big.png" },
+}
+```
+
+The config is reloaded when the file changes. If an edit has an error, hyprsnow prints it and keeps the previous config.
+
 **Note: CLI arguments override config file values unless you changed the config after starting hyprsnow. Hotreload
 changes supercede CLI args.**
+
+### Migrating from `hyprsnow.conf`
+
+The old hyprlang `hyprsnow.conf` is no longer read. Move the values out of the `general { }` block into the returned
+table, and replace the repeated `image_path = ...` lines with a single `image_paths = { ... }` list.
 
 ## Hyprland Integration
 
