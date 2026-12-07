@@ -24,7 +24,7 @@ fn main() -> Result<(), iced_layershell::Error> {
     })
     .subscription(app::subscription)
     .settings(Settings {
-        // No surface at startup. The app opens one per monitor once it knows the monitors.
+        // No surface at startup. The app opens surfaces once it knows the monitors.
         layer_settings: LayerShellSettings {
             start_mode: StartMode::Background,
             ..Default::default()

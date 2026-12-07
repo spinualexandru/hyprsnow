@@ -14,6 +14,7 @@ pub enum SnowLayer {
     Bottom,
     Top,
     Overlay,
+    Both,
 }
 
 impl std::str::FromStr for SnowLayer {
@@ -25,8 +26,9 @@ impl std::str::FromStr for SnowLayer {
             "bottom" => Ok(Self::Bottom),
             "top" => Ok(Self::Top),
             "overlay" => Ok(Self::Overlay),
+            "both" => Ok(Self::Both),
             other => Err(format!(
-                "unknown layer '{other}', expected background, bottom, top or overlay"
+                "unknown layer '{other}', expected background, bottom, top, overlay or both"
             )),
         }
     }

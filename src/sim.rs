@@ -3,7 +3,7 @@
 //! Everything here is plain state and math in monitor-local logical pixels. It knows nothing
 //! about rendering or Hyprland, which keeps it unit-testable.
 
-use crate::config::SnowConfig;
+use crate::config::{SnowConfig, SnowLayer};
 use std::f32::consts::{PI, TAU};
 
 /// Width of one column of a snow pile, in pixels.
@@ -668,6 +668,8 @@ pub struct Scene {
     pub width: f32,
     pub height: f32,
     pub flakes: Vec<Flake>,
+    /// Number of leading (most distant) flakes drawn behind windows.
+    pub distant_count: usize,
     /// Clumps knocked off piles. They fall, then disappear.
     pub debris: Vec<Flake>,
     pub piles: Vec<Pile>,
@@ -687,6 +689,7 @@ impl Scene {
             width,
             height,
             flakes: Vec::new(),
+            distant_count: 0,
             debris: Vec::new(),
             piles: Vec::new(),
             visibility: 0.0,
@@ -797,6 +800,17 @@ impl Scene {
             self.flakes.push(flake);
         }
         self.flakes.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+        self.distant_count = if cfg.layer == SnowLayer::Both {
+            self.flakes.len() / 2
+        } else {
+            0
+        };
+        // A reload can move a resting flake into the distance, past its old ledge.
+        for flake in &mut self.flakes[..self.distant_count] {
+            if matches!(flake.state, State::Landed { .. }) {
+                flake.release();
+            }
+        }
     }
 
     /// Rebuilds the ledges from the windows currently on screen.
@@ -991,7 +1005,7 @@ impl Scene {
             ..
         } = self;
 
-        for flake in flakes.iter_mut() {
+        for (index, flake) in flakes.iter_mut().enumerate() {
             match flake.state {
                 State::Falling => {
                     let foot_before = flake.y + flake.radius * 0.5;
@@ -1004,7 +1018,8 @@ impl Scene {
                     }
 
                     let foot = flake.y + flake.radius * 0.5;
-                    if flake.vy > 0.0
+                    if index >= self.distant_count
+                        && flake.vy > 0.0
                         && flake.kind != Kind::Bokeh
                         && let Some((key, offset)) =
                             try_land(piles, rng, flake, foot_before, foot, 1.0)
@@ -1161,6 +1176,41 @@ mod tests {
         cfg.intensity = 1;
         shrinking.apply_config(&old, &cfg);
         assert_eq!(shrinking.flakes.len(), 50);
+    }
+
+    #[test]
+    fn both_layers_share_one_population_and_only_nearby_flakes_land() {
+        let single = SnowConfig::default();
+        let both = SnowConfig {
+            layer: SnowLayer::Both,
+            ..single.clone()
+        };
+        let mut scene = scene(&single);
+        let count = scene.flakes.len();
+        scene.flakes[0].state = State::Landed {
+            key: PileKey::Ground,
+            offset: 1.0,
+            age: 0.0,
+        };
+        scene.apply_config(&single, &both);
+        assert_eq!(scene.flakes.len(), count);
+        assert_eq!(scene.distant_count, count / 2);
+        assert_eq!(scene.flakes[0].state, State::Falling);
+
+        let mut something_landed = false;
+        for frame in 0..600 {
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &both, None);
+            let (distant, nearby) = scene.flakes.split_at(scene.distant_count);
+            assert!(distant.iter().all(|f| f.state == State::Falling));
+            something_landed |= nearby
+                .iter()
+                .any(|f| matches!(f.state, State::Landed { .. }));
+        }
+        assert!(something_landed);
+        scene.resize(1280.0, 720.0, &both);
+        assert_eq!(scene.distant_count, scene.flakes.len() / 2);
+        scene.apply_config(&both, &single);
+        assert_eq!(scene.distant_count, 0);
     }
 
     #[test]
