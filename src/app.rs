@@ -1,4 +1,4 @@
-//! The iced application: one transparent layer surface per monitor, each showing a [`Scene`].
+//! The iced application: one [`Scene`] per monitor, drawn across its transparent layer surfaces.
 
 use crate::config::{self, SnowConfig, SnowLayer};
 use crate::hyprland::{self, MonitorInfo, World};
@@ -28,14 +28,35 @@ const REOPEN_ATTEMPTS: u8 = 3;
 
 struct Output {
     name: String,
-    id: window::Id,
+    surfaces: Vec<Surface>,
     scene: Scene,
     scale: f32,
     piles: canvas::Cache,
     piles_drawn: Instant,
+}
+
+struct Surface {
+    id: window::Id,
+    layer: Layer,
     /// The compositor has set the surface up, so Hyprland lists it.
     opened: bool,
     reopened: u8,
+}
+
+impl SnowLayer {
+    fn surfaces(self) -> &'static [Layer] {
+        match self {
+            Self::Background => &[Layer::Background],
+            Self::Bottom => &[Layer::Bottom],
+            Self::Top => &[Layer::Top],
+            Self::Overlay => &[Layer::Overlay],
+            Self::Both => &[Layer::Bottom, Layer::Overlay],
+        }
+    }
+
+    fn draws_piles(self, layer: Layer) -> bool {
+        self != Self::Both || layer != Layer::Bottom
+    }
 }
 
 /// Turns pointer samples, which arrive slower than frames, into a position and a velocity.
@@ -147,15 +168,10 @@ impl App {
         self.config.monitors.is_empty() || self.config.monitors.contains(&monitor.name)
     }
 
-    fn surface_settings(&self, monitor: &MonitorInfo) -> NewLayerShellSettings {
+    fn surface_settings(layer: Layer, monitor: &MonitorInfo) -> NewLayerShellSettings {
         NewLayerShellSettings {
             size: Some((0, 0)),
-            layer: match self.config.layer {
-                SnowLayer::Background => Layer::Background,
-                SnowLayer::Bottom => Layer::Bottom,
-                SnowLayer::Top => Layer::Top,
-                SnowLayer::Overlay => Layer::Overlay,
-            },
+            layer,
             anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
             // -1 stretches over bars and panels instead of stopping at them.
             exclusive_zone: Some(-1),
@@ -171,10 +187,10 @@ impl App {
         }
     }
 
-    /// Opens a surface for every monitor that lacks one, closes the ones whose monitor is gone,
-    /// and hands each scene its windows.
+    /// Reconcile monitors and layers independently so the scene survives a layer change.
     fn sync_outputs(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
+        let layers = self.config.layer.surfaces();
         let monitors: Vec<MonitorInfo> = self
             .world
             .monitors
@@ -183,27 +199,31 @@ impl App {
             .cloned()
             .collect();
 
-        self.outputs.retain(|output| {
+        self.outputs.retain_mut(|output| {
             let keep = monitors.iter().any(|monitor| monitor.name == output.name);
-            if !keep {
-                tasks.push(Task::done(Message::RemoveWindow(output.id)));
-            }
+            output.surfaces.retain(|surface| {
+                if keep && layers.contains(&surface.layer) {
+                    true
+                } else {
+                    tasks.push(Task::done(Message::RemoveWindow(surface.id)));
+                    false
+                }
+            });
             keep
         });
 
         for monitor in &monitors {
-            let index = match self
+            let output = match self
                 .outputs
-                .iter()
-                .position(|output| output.name == monitor.name)
+                .iter_mut()
+                .find(|output| output.name == monitor.name)
             {
-                Some(index) => index,
+                Some(output) => output,
                 None => {
-                    let id = window::Id::unique();
                     self.seed = self.seed.wrapping_add(0x9e37_79b9);
                     self.outputs.push(Output {
                         name: monitor.name.clone(),
-                        id,
+                        surfaces: Vec::new(),
                         scene: Scene::new(
                             (monitor.x, monitor.y),
                             monitor.width,
@@ -214,16 +234,24 @@ impl App {
                         scale: monitor.scale,
                         piles: canvas::Cache::new(),
                         piles_drawn: Instant::now(),
-                        opened: false,
-                        reopened: 0,
                     });
-                    let settings = self.surface_settings(monitor);
-                    tasks.push(Task::done(Message::NewLayerShell { settings, id }));
-                    self.outputs.len() - 1
+                    self.outputs.last_mut().unwrap()
                 }
             };
 
-            let output = &mut self.outputs[index];
+            for &layer in layers {
+                if !output.surfaces.iter().any(|surface| surface.layer == layer) {
+                    let id = window::Id::unique();
+                    let settings = Self::surface_settings(layer, monitor);
+                    tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+                    output.surfaces.push(Surface {
+                        id,
+                        layer,
+                        opened: false,
+                        reopened: 0,
+                    });
+                }
+            }
             output.scale = monitor.scale;
             output.scene.origin = (monitor.x, monitor.y);
             output
@@ -238,7 +266,6 @@ impl App {
             );
         }
 
-        tasks.push(self.reopen_misplaced());
         Task::batch(tasks)
     }
 
@@ -249,47 +276,48 @@ impl App {
     /// can be nothing yet, and then the compositor puts the surface on the focused monitor.
     /// Hyprland lists where our surfaces really are, so this notices and asks again.
     fn reopen_misplaced(&mut self) -> Task<Message> {
-        let owned = |name: &str| self.outputs.iter().filter(|o| o.name == name).count();
-        let stray = self
-            .world
-            .monitors
-            .iter()
-            .any(|monitor| monitor.surfaces as usize > owned(&monitor.name));
-        if !stray {
-            return Task::none();
-        }
-
         let mut tasks = Vec::new();
-        for index in 0..self.outputs.len() {
-            let output = &self.outputs[index];
-            let Some(monitor) = self
-                .world
-                .monitors
-                .iter()
-                .find(|monitor| monitor.name == output.name)
-            else {
-                continue;
-            };
-            if !output.opened || monitor.surfaces > 0 {
+        for &layer in self.config.layer.surfaces() {
+            // A missing surface only indicates misplacement if this same layer has a surplus
+            // elsewhere. Its sibling may already be on the correct monitor.
+            let stray =
+                self.world.monitors.iter().any(|monitor| {
+                    monitor.surfaces[layer as usize] > usize::from(self.wants(monitor))
+                });
+            if !stray {
                 continue;
             }
-            if output.reopened >= REOPEN_ATTEMPTS {
-                continue;
-            }
-            let settings = self.surface_settings(monitor);
-            let output = &mut self.outputs[index];
-            let id = window::Id::unique();
-            tasks.push(Task::done(Message::RemoveWindow(output.id)));
-            tasks.push(Task::done(Message::NewLayerShell { settings, id }));
-            output.id = id;
-            output.opened = false;
-            output.reopened += 1;
-            output.piles.clear();
-            if output.reopened == REOPEN_ATTEMPTS {
-                eprintln!(
-                    "hyprsnow: The snow for {} keeps opening on another monitor",
-                    output.name
-                );
+
+            for output in &mut self.outputs {
+                let Some(monitor) = self.world.monitors.iter().find(|m| m.name == output.name)
+                else {
+                    continue;
+                };
+                if monitor.surfaces[layer as usize] != 0 {
+                    continue;
+                }
+                let Some(surface) = output.surfaces.iter_mut().find(|s| s.layer == layer) else {
+                    continue;
+                };
+                if !surface.opened || surface.reopened >= REOPEN_ATTEMPTS {
+                    continue;
+                }
+                tasks.push(Task::done(Message::RemoveWindow(surface.id)));
+                surface.id = window::Id::unique();
+                surface.opened = false;
+                surface.reopened += 1;
+                let settings = Self::surface_settings(layer, monitor);
+                tasks.push(Task::done(Message::NewLayerShell {
+                    settings,
+                    id: surface.id,
+                }));
+                output.piles.clear();
+                if surface.reopened == REOPEN_ATTEMPTS {
+                    eprintln!(
+                        "hyprsnow: The {layer:?} snow for {} keeps opening on another monitor",
+                        output.name
+                    );
+                }
             }
         }
         Task::batch(tasks)
@@ -303,18 +331,29 @@ impl App {
             self.sprites = Sprites::new(&self.config);
         }
 
-        let mut tasks = Vec::new();
-        if old.layer != self.config.layer {
-            // A surface cannot change layer in place here, so open fresh ones.
-            for output in self.outputs.drain(..) {
-                tasks.push(Task::done(Message::RemoveWindow(output.id)));
-            }
-        }
         for output in &mut self.outputs {
             output.scene.apply_config(&old, &self.config);
+            output.piles.clear();
         }
-        tasks.push(self.sync_outputs());
-        Task::batch(tasks)
+        self.sync_outputs()
+    }
+
+    fn surface_size(&mut self, id: window::Id, size: Size, opened: bool) {
+        for output in &mut self.outputs {
+            if let Some(surface) = output.surfaces.iter_mut().find(|s| s.id == id) {
+                if opened {
+                    surface.opened = true;
+                    hyprland::refresh_surfaces();
+                }
+                // Both surfaces fill the monitor. Use one size authority so asynchronous
+                // configure events cannot resize the shared scene back to an old size.
+                if self.config.layer.draws_piles(surface.layer) {
+                    output.scene.resize(size.width, size.height, &self.config);
+                    output.piles.clear();
+                }
+                break;
+            }
+        }
     }
 
     fn tick(&mut self, now: Instant) {
@@ -377,29 +416,25 @@ fn handle(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::World(world) => {
             app.world = world;
-            app.sync_outputs()
+            Task::batch([app.sync_outputs(), app.reopen_misplaced()])
         }
         Message::Config(config) => app.apply_config(*config),
         Message::Opened(id, size) => {
-            if let Some(output) = app.outputs.iter_mut().find(|output| output.id == id) {
-                output.opened = true;
-                output.scene.resize(size.width, size.height, &app.config);
-                output.piles.clear();
-            }
-            // The world we already have may show that it opened in the wrong place.
-            app.reopen_misplaced()
+            app.surface_size(id, size, true);
+            Task::none()
         }
         Message::Resized(id, size) => {
-            // The compositor has the last word on how big the surface is.
-            if let Some(output) = app.outputs.iter_mut().find(|output| output.id == id) {
-                output.scene.resize(size.width, size.height, &app.config);
-                output.piles.clear();
-            }
+            app.surface_size(id, size, false);
             Task::none()
         }
         Message::Closed(id) => {
-            // The monitor was unplugged. If it is still listed, the next world update reopens it.
-            app.outputs.retain(|output| output.id != id);
+            for output in &mut app.outputs {
+                if let Some(index) = output.surfaces.iter().position(|s| s.id == id) {
+                    output.surfaces.swap_remove(index);
+                    hyprland::refresh_surfaces();
+                    break;
+                }
+            }
             Task::none()
         }
         _ => Task::none(),
@@ -407,11 +442,14 @@ fn handle(app: &mut App, message: Message) -> Task<Message> {
 }
 
 pub fn view(app: &App, id: window::Id) -> Element<'_, Message, Theme, Renderer> {
-    match app.outputs.iter().find(|output| output.id == id) {
-        Some(output) => Canvas::new(SnowCanvas {
+    match app.outputs.iter().find_map(|output| {
+        let surface = output.surfaces.iter().find(|surface| surface.id == id)?;
+        Some((output, surface.layer))
+    }) {
+        Some((output, layer)) => Canvas::new(SnowCanvas {
             scene: &output.scene,
             sprites: &app.sprites,
-            piles: &output.piles,
+            piles: app.config.layer.draws_piles(layer).then_some(&output.piles),
             config: &app.config,
             time: app.time,
             scale: output.scale,
@@ -462,6 +500,46 @@ pub fn subscription(app: &App) -> Subscription<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_misplaced_half_of_a_pair_is_reopened() {
+        let config = SnowConfig {
+            layer: SnowLayer::Both,
+            ..SnowConfig::default()
+        };
+        let (mut app, _) = boot(config);
+        let monitor = |name: &str, surfaces| MonitorInfo {
+            name: name.into(),
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+            fullscreen: false,
+            reserved_bottom: 0.0,
+            surfaces,
+        };
+        app.world.monitors = vec![monitor("A", [0, 1, 0, 2]), monitor("B", [0, 1, 0, 0])];
+        let _ = app.sync_outputs();
+        for output in &mut app.outputs {
+            for surface in &mut output.surfaces {
+                surface.opened = true;
+            }
+        }
+        let ids = |app: &App| {
+            app.outputs
+                .iter()
+                .flat_map(|output| output.surfaces.iter().map(|surface| surface.id))
+                .collect::<Vec<_>>()
+        };
+        let before = ids(&app);
+        let _ = app.reopen_misplaced();
+        let after = ids(&app);
+        assert_eq!(&after[..3], &before[..3]);
+        assert_ne!(after[3], before[3]);
+        let _ = handle(&mut app, Message::Closed(before[3]));
+        assert_eq!(ids(&app), after);
+    }
 
     #[test]
     fn pointer_speed_follows_steady_samples() {

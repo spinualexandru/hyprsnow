@@ -66,7 +66,7 @@ pub struct Args {
     #[arg(long)]
     pub fps: Option<u32>,
 
-    /// Layer to draw on: background, bottom, top or overlay
+    /// Layer to draw on: background, bottom, top, overlay, or both (bottom and overlay)
     #[arg(long)]
     pub layer: Option<SnowLayer>,
 

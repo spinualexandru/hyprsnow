@@ -18,7 +18,8 @@ const SHADE_DEPTH: f32 = 14.0;
 pub struct SnowCanvas<'a> {
     pub scene: &'a Scene,
     pub sprites: &'a Sprites,
-    pub piles: &'a canvas::Cache,
+    /// Only the surface with nearby flakes draws the accumulated snow.
+    pub piles: Option<&'a canvas::Cache>,
     pub config: &'a SnowConfig,
     pub time: f64,
     pub scale: f32,
@@ -202,14 +203,21 @@ impl<Message> canvas::Program<Message> for SnowCanvas<'_> {
             return Vec::new();
         }
 
-        let piles = self.piles.draw(renderer, bounds.size(), |frame| {
-            for pile in scene.piles.iter().filter(|pile| pile.present) {
-                self.draw_pile(frame, pile, opacity * pile.reveal * 0.96);
-            }
-        });
+        let mut geometry = Vec::new();
+        let (distant, nearby) = scene.flakes.split_at(scene.distant_count);
+        let flakes = if let Some(cache) = self.piles {
+            geometry.push(cache.draw(renderer, bounds.size(), |frame| {
+                for pile in scene.piles.iter().filter(|pile| pile.present) {
+                    self.draw_pile(frame, pile, opacity * pile.reveal * 0.96);
+                }
+            }));
+            nearby
+        } else {
+            distant
+        };
 
         let mut frame = Frame::new(renderer, bounds.size());
-        for flake in &scene.flakes {
+        for flake in flakes {
             // A flake resting on the snow is half sunk into it.
             let squash = if matches!(flake.state, State::Landed { .. }) {
                 0.85
@@ -229,21 +237,23 @@ impl<Message> canvas::Program<Message> for SnowCanvas<'_> {
                 flake.opacity(self.time) * opacity,
             );
         }
-        for clump in &scene.debris {
-            let alpha = clump.opacity(self.time) * opacity;
-            self.draw_sprite(
-                &mut frame,
-                Kind::Dot,
-                Point::new(clump.x, clump.y),
-                clump.radius,
-                0.0,
-                alpha,
-            );
+        if self.piles.is_some() {
+            for clump in &scene.debris {
+                let alpha = clump.opacity(self.time) * opacity;
+                self.draw_sprite(
+                    &mut frame,
+                    Kind::Dot,
+                    Point::new(clump.x, clump.y),
+                    clump.radius,
+                    0.0,
+                    alpha,
+                );
+            }
+            for pile in scene.piles.iter().filter(|pile| pile.present) {
+                self.draw_sparkles(&mut frame, pile, opacity * pile.reveal);
+            }
         }
-        for pile in scene.piles.iter().filter(|pile| pile.present) {
-            self.draw_sparkles(&mut frame, pile, opacity * pile.reveal);
-        }
-
-        vec![piles, frame.into_geometry()]
+        geometry.push(frame.into_geometry());
+        geometry
     }
 }

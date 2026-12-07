@@ -9,6 +9,8 @@ https://github.com/user-attachments/assets/2a56d889-c336-48d6-a13f-fba55e9aadbb
 
 - **Depth.** Far flakes are small, dim and slow. Near ones are large and bright, and a few pass close enough to be out
   of focus. Larger flakes are drawn as six-armed crystals that turn as they fall.
+- **Layers.** Set `layer = "both"` to see distant flakes behind windows while nearby flakes fall in front. Both layers
+  share the configured flake count. Only nearby flakes settle on windows and the ground.
 - **Wind.** Each flake flutters on its own, and all of them follow gusts that sweep across the screen and small eddies
   that make them wander. You can add a steady wind on top.
 - **Accumulation.** Snow builds up on the top edge of every visible window and on the ground. It slumps when it gets too
@@ -78,7 +80,7 @@ for example `pile_height` is `--pile-height`.
 | `cursor`             | `--no-cursor`             | `true`      | Let the mouse pointer push flakes around and knock snow off.                            |
 | `cursor_radius`      |                           | `80.0`      | How far from the pointer flakes react, in pixels.                                       |
 | `fps`                | `--fps <int>`             | `60`        | Frames per second. 0 follows the refresh rate of the monitor.                           |
-| `layer`              | `--layer <name>`          | `"overlay"` | `overlay` and `top` snow in front of windows, `bottom` and `background` behind them.    |
+| `layer`              | `--layer <name>`          | `"overlay"` | `overlay` or `top` in front, `bottom` or `background` behind, `both` on both sides.    |
 | `show_on_fullscreen` | `--show-on-fullscreen`    | `false`     | Keep snowing over fullscreen windows.                                                   |
 | `monitors`           | `--monitor <name...>`     | all         | Only snow on these outputs, for example `{ "DP-1" }`. See `hyprctl monitors`.           |
 | `image_paths`        | `--image-path <path...>`  | none        | Images to use as snowflakes instead of the built-in ones. Use a transparent background. |
@@ -159,6 +161,10 @@ no fullscreen detection there.
 hyprsnow redraws the whole overlay every frame, so it is never free. On a 2560x1600 laptop panel at the default 60 fps
 it uses about 7% of one CPU core. Lower `fps` to trade smoothness for battery: 30 uses a little over half of that. Battery
 impact has not been measured.
+
+On a 1920×1080 headless Hyprland output at scale 1, the release build used 5.7% of one CPU core with
+`--layer overlay` and 6.5% with `--layer both`. Each figure averages two 12-second samples of the hyprsnow
+process at the default intensity and 60 fps. GPU and compositor time are outside this measurement.
 
 ## Dependencies
 

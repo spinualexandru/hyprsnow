@@ -39,6 +39,17 @@ static ANIMATING: AtomicBool = AtomicBool::new(true);
 /// Wakes the watcher from its wait.
 static WAKE: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 
+/// Ask for a fresh snapshot after a surface opens or closes. The layer counts can be
+/// unchanged when a replacement opens on the same wrong output as its predecessor.
+static REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn refresh_surfaces() {
+    REFRESH_REQUESTED.store(true, Ordering::Relaxed);
+    if let Some(wake) = WAKE.get() {
+        let _ = wake.send(());
+    }
+}
+
 /// Tells the watcher whether any snow is on screen. While none is, it stops following the
 /// pointer and only looks at the windows when Hyprland reports an event.
 pub fn set_animating(animating: bool) {
@@ -83,8 +94,8 @@ pub struct MonitorInfo {
     pub fullscreen: bool,
     /// Height of a bar reserved at the bottom of the monitor.
     pub reserved_bottom: f32,
-    /// How many of our own layer surfaces Hyprland shows here. It should be one.
-    pub surfaces: u8,
+    /// Number of surfaces owned by this process at each Wayland layer level.
+    pub surfaces: [usize; 4],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -110,7 +121,7 @@ impl World {
                 scale: 1.0,
                 fullscreen: false,
                 reserved_bottom: 0.0,
-                surfaces: 0,
+                surfaces: [0; 4],
             }],
             ..Self::default()
         }
@@ -196,19 +207,18 @@ fn fetch_world(decor: Decor) -> Option<World> {
 }
 
 /// How many layer surfaces of this process `layers` lists on the monitor called `name`.
-fn own_surfaces(layers: &Value, name: &str) -> u8 {
+fn own_surfaces(layers: &Value, name: &str) -> [usize; 4] {
     let pid = std::process::id() as i64;
-    let count = layers[name]["levels"]
-        .as_object()
-        .into_iter()
-        .flat_map(|levels| levels.values())
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter(|layer| {
-            layer["namespace"].as_str() == Some(NAMESPACE) && layer["pid"].as_i64() == Some(pid)
-        })
-        .count();
-    count.min(u8::MAX as usize) as u8
+    std::array::from_fn(|level| {
+        layers[name]["levels"][level.to_string()]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|layer| {
+                layer["namespace"].as_str() == Some(NAMESPACE) && layer["pid"].as_i64() == Some(pid)
+            })
+            .count()
+    })
 }
 
 fn parse_world(monitors: &Value, clients: &Value, layers: &Value, decor: Decor) -> Option<World> {
@@ -450,6 +460,7 @@ fn watch(output: UnboundedSender<World>) {
             decor_at = Some(now);
         }
 
+        let refresh = REFRESH_REQUESTED.swap(false, Ordering::Relaxed);
         let world = match fetch_world(decor) {
             Some(world) => world,
             // One missed answer is not a reason to tear the snow down. Ask again shortly.
@@ -467,7 +478,7 @@ fn watch(output: UnboundedSender<World>) {
             } else {
                 IDLE_WORLD_INTERVAL
             };
-        if last.as_ref() != Some(&world) {
+        if refresh || last.as_ref() != Some(&world) {
             last = Some(world.clone());
             if output.unbounded_send(world).is_err() {
                 return;
@@ -556,15 +567,15 @@ mod tests {
         let layers = json!({
             "DP-1": { "levels": {
                 "0": [{ "namespace": "wallpaper", "pid": pid }],
+                "1": [{ "namespace": NAMESPACE, "pid": pid }],
                 "3": [
-                    { "namespace": NAMESPACE, "pid": pid },
                     { "namespace": NAMESPACE, "pid": pid },
                     { "namespace": NAMESPACE, "pid": pid + 1 },
                 ],
             }},
         });
         let world = parse_world(&monitors(), &json!([]), &layers, Decor::default()).unwrap();
-        assert_eq!(world.monitors[0].surfaces, 2);
-        assert_eq!(own_surfaces(&layers, "HDMI-A-1"), 0);
+        assert_eq!(world.monitors[0].surfaces, [0, 1, 0, 1]);
+        assert_eq!(own_surfaces(&layers, "HDMI-A-1"), [0; 4]);
     }
 }
