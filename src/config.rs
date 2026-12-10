@@ -146,8 +146,30 @@ impl SnowConfig {
         self.melt_time = finite(self.melt_time, defaults.melt_time).clamp(1.0, 86_400.0);
         self.cursor_radius = finite(self.cursor_radius, defaults.cursor_radius).clamp(10.0, 1000.0);
         self.fps = self.fps.min(1000);
-        self.image_paths = self.image_paths.filter(|paths| !paths.is_empty());
+        let home = std::env::var("HOME").ok();
+        self.image_paths = self
+            .image_paths
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| expand_home(path, home.as_deref()))
+                    .collect()
+            });
         self
+    }
+}
+
+/// Replaces a leading `~` with the home directory, as a shell would. Lua strings and quoted
+/// command line arguments reach us unexpanded. `~user` and paths without a home are left alone.
+fn expand_home(path: String, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|home| !home.is_empty()) else {
+        return path;
+    };
+    match path.strip_prefix('~') {
+        Some("") => home.to_string(),
+        Some(rest) if rest.starts_with('/') => format!("{}{rest}", home.trim_end_matches('/')),
+        _ => path,
     }
 }
 
@@ -556,6 +578,7 @@ pub fn changes() -> UnboundedReceiver<SnowConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     fn parse(source: &str) -> Result<SnowConfig, String> {
         parse_config(source, "=test")
@@ -628,6 +651,56 @@ mod tests {
     fn single_image_path_string() {
         let config = parse(r#"return { image_paths = "/a.png" }"#).unwrap();
         assert_eq!(config.image_paths, Some(vec!["/a.png".into()]));
+    }
+
+    #[test]
+    fn tilde_expands_to_the_home_directory() {
+        let home = Some("/home/me");
+        let expand = |path: &str| expand_home(path.to_string(), home);
+        assert_eq!(
+            expand("~/.config/hypr/leaf.png"),
+            "/home/me/.config/hypr/leaf.png"
+        );
+        assert_eq!(expand("~"), "/home/me");
+        assert_eq!(
+            expand_home("~/a.png".into(), Some("/home/me/")),
+            "/home/me/a.png"
+        );
+        assert_eq!(expand("/abs/~/a.png"), "/abs/~/a.png");
+        assert_eq!(expand("~other/a.png"), "~other/a.png");
+        assert_eq!(expand("relative/a.png"), "relative/a.png");
+        assert_eq!(expand_home("~/a.png".into(), None), "~/a.png");
+        assert_eq!(expand_home("~/a.png".into(), Some("")), "~/a.png");
+    }
+
+    #[test]
+    fn image_paths_from_the_config_file_expand_tilde() {
+        let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) else {
+            return;
+        };
+        let config =
+            parse(r#"return { image_paths = { "~/.config/hypr/leaf.png", "/b.png" } }"#).unwrap();
+        assert_eq!(
+            config.image_paths,
+            Some(vec![
+                format!("{}/.config/hypr/leaf.png", home.trim_end_matches('/')),
+                "/b.png".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn image_paths_from_the_command_line_expand_tilde() {
+        let Some(home) = std::env::var("HOME").ok().filter(|home| !home.is_empty()) else {
+            return;
+        };
+        let mut config = SnowConfig::default();
+        let args = Args::try_parse_from(["hyprsnow", "--image-path", "~/flake.png"]).unwrap();
+        apply_cli_overrides(&mut config, &args);
+        assert_eq!(
+            config.image_paths,
+            Some(vec![format!("{}/flake.png", home.trim_end_matches('/'))])
+        );
     }
 
     #[test]
