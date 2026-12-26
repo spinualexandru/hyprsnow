@@ -187,15 +187,37 @@ fn workspace_name(workspace: &Value) -> &str {
 
 /// Border size and corner rounding. Asked for separately from the windows so that a Hyprland
 /// that renames these options costs us the fine positioning, not the windows.
+///
+/// A sharp shadow is drawn as a solid ring outside the border, so it counts as part of the
+/// edge the snow sits on. A soft one does not.
 fn fetch_decor() -> Decor {
     let replies = request(&[
         "getoption general:border_size",
         "getoption decoration:rounding",
     ]);
     replies.map_or_else(Decor::default, |replies| Decor {
-        border: option(&replies[0]),
+        border: option(&replies[0]) + fetch_sharp_shadow(),
         rounding: option(&replies[1]),
     })
+}
+
+/// How far a sharp shadow reaches above a window; 0 for none or a soft one. Asked for on its
+/// own, so a Hyprland without these options still gets the border.
+fn fetch_sharp_shadow() -> f32 {
+    let Some(replies) = request(&[
+        "getoption decoration:shadow:enabled",
+        "getoption decoration:shadow:sharp",
+        "getoption decoration:shadow:range",
+        "getoption decoration:shadow:offset",
+    ]) else {
+        return 0.0;
+    };
+    let flag = |reply: &Value| reply["bool"].as_bool().unwrap_or(option(reply) != 0.0);
+    if !flag(&replies[0]) || !flag(&replies[1]) {
+        return 0.0;
+    }
+    // an offset moves the ring down, so less of it shows above the window
+    (option(&replies[2]) - number(&replies[3]["vec2"][1])).max(0.0)
 }
 
 fn fetch_world(decor: Decor) -> Option<World> {
