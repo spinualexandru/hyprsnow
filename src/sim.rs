@@ -2481,8 +2481,8 @@ mod tests {
         let hill = |x: f32| 4.0 + 3.0 * ((x - 200.0) / 60.0).sin();
         let heaped = || {
             let (mut scene, cfg) = quiet_scene();
-            for i in 0..200 {
-                scene.piles[1].bins[i] = hill(200.0 + (i as f32 + 0.5) * BIN);
+            for (i, bin) in scene.piles[1].bins.iter_mut().enumerate() {
+                *bin = hill(200.0 + (i as f32 + 0.5) * BIN);
             }
             (scene, cfg)
         };

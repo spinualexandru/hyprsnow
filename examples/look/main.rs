@@ -183,7 +183,7 @@ fn layer(
 ) -> Vec<u32> {
     let (width, height) = (scene.width as i32, scene.height as i32);
     painter.update_piles(scene, config, now);
-    let items = painter.arrange(scene, config, time, 0.0, &[], Part::Everything);
+    let items = painter.arrange(scene, config, time, Some(0.0), &[], Part::Everything);
     let mut everything = Bands::new(width, height, 64, 0);
     everything.mark(Rect {
         x0: 0,
@@ -500,7 +500,7 @@ fn bench(config: &SnowConfig) {
         painter.update_piles(&scene, config, start + Duration::from_secs_f64(time));
         scene.piles_changed = false;
         lap(1);
-        let items = painter.arrange(&scene, config, time, 0.75, &shown, Part::Everything);
+        let items = painter.arrange(&scene, config, time, None, &shown, Part::Everything);
         lap(2);
         area.reset();
         mark_changes(&mut area, &shown, &items);

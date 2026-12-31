@@ -6,7 +6,7 @@
 use crate::config::SnowConfig;
 use crate::pile::{Look, PileArt};
 use crate::raster::{Bands, Canvas, Placement, Rect, Sprite};
-use crate::sim::{Kind, Pile, Scene, State};
+use crate::sim::{Kind, Pile, Scene};
 use crate::sprites::{Picture, Sprites};
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
@@ -38,6 +38,29 @@ pub struct Item {
 impl Item {
     pub fn bounds(&self) -> Rect {
         self.at.bounds()
+    }
+
+    pub fn place(&self) -> Placement {
+        self.at
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// What the red, green and blue of its picture are multiplied with.
+    pub fn tint(&self) -> [f32; 3] {
+        [self.light; 3]
+    }
+
+    /// How many pixels off this may be before it is worth drawing again. For the compositor every flake
+    /// that is drawn costs a lot, and nobody can tell that something small and faint moves in steps.
+    fn patience(&self) -> f32 {
+        match self.kind {
+            // Too blurred to have an edge that gives the steps away.
+            Some(Kind::Bokeh) => 2.0,
+            _ => (3.0 / (self.at.half * self.alpha)).clamp(0.75, 1.5),
+        }
     }
 
     /// True when nobody would notice the difference.
@@ -126,8 +149,26 @@ impl Painter {
     }
 
     fn stock(&self, kind: Option<Kind>) -> &Stock {
-        let found = self.stock.iter().find(|(known, _)| *known == kind);
-        &found.unwrap_or(&self.stock[0]).1
+        &self.stock[self.index(kind)].1
+    }
+
+    fn index(&self, kind: Option<Kind>) -> usize {
+        let found = self.stock.iter().position(|(known, _)| *known == kind);
+        found.unwrap_or(0)
+    }
+
+    /// Every picture that an item can show.
+    pub fn pictures(&self) -> impl Iterator<Item = &Picture> {
+        self.stock.iter().map(|(_, stock)| &stock.picture)
+    }
+
+    /// Which of them, and which of its levels.
+    pub fn picture_of(&self, item: &Item) -> (usize, usize) {
+        (self.index(item.kind), item.level)
+    }
+
+    pub fn piles(&self) -> &[PileArt] {
+        &self.piles
     }
 
     /// Brings the pictures of the piles up to date, where they are due.
@@ -189,15 +230,15 @@ impl Painter {
             .map(|(_, rect)| *rect)
     }
 
-    /// Lists what this frame shows. `before` is the list of the last frame: a flake that has moved
-    /// less than `still` pixels since it was last drawn stays exactly as it was, so that it costs
-    /// nothing at all.
+    /// Lists what this frame shows. `before` is the list of the last frame: a flake that has hardly
+    /// moved since it was last drawn stays exactly as it was, so that it costs nothing at all. `still`
+    /// sets how many pixels that is, instead of leaving it to the flake.
     pub fn arrange(
         &self,
         scene: &Scene,
         config: &SnowConfig,
         time: f64,
-        still: f32,
+        still: Option<f32>,
         before: &[Item],
         part: Part,
     ) -> Vec<Item> {
@@ -236,8 +277,7 @@ impl Painter {
                 light,
             };
             // Debris comes and goes, so only the flakes keep their places in the list.
-            let resting = matches!(flake.state, State::Landed { .. });
-            let still = if resting { still.max(0.75) } else { still };
+            let still = still.unwrap_or_else(|| item.patience());
             let old = before.get(i).filter(|_| i < flakes.len());
             items.push(
                 *old.filter(|old| old.resembles(&item, still))
@@ -301,7 +341,7 @@ impl Painter {
                 sprite,
                 item.at,
                 item.alpha,
-                [item.light; 3],
+                item.tint(),
                 area.parts(item.bounds()),
             );
         }

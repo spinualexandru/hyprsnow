@@ -1,9 +1,10 @@
-//! Prototype: the overlay as a plain Wayland client, without iced and without a graphics context.
+//! Prototype: the overlay as a plain Wayland client, without iced.
 //!
-//! It runs the real simulation, repaints only what the snow touches and tells the compositor so.
+//! It runs the real simulation and tells the compositor exactly where the snow changed the picture.
 //! Takes the same options as hyprsnow and reads the same config file. A few environment variables are for
 //! experiments:
 //!
+//! - `SNOW_BACKEND`: `shm` draws on the processor. That also happens where there is no OpenGL ES 3.
 //! - `SNOW_DAMAGE`: `full`, or `HEIGHT:GAP` for bands of that many rows in which spans closer than
 //!   the gap are joined
 //! - `SNOW_STILL`: how many pixels a flake may move before it is drawn again
@@ -22,6 +23,7 @@ mod sim;
 #[path = "../../src/sprites.rs"]
 mod sprites;
 
+mod gpu;
 mod lanes;
 mod paint;
 mod pile;
@@ -30,13 +32,15 @@ mod wayland;
 
 use clap::Parser;
 use config::{SnowConfig, SnowLayer};
+use gpu::{Gpu, Stage};
 use hyprland::{MonitorInfo, World};
 use paint::{Painter, Part};
 use sim::{Cursor, Scene};
 use smithay_client_toolkit::shell::wlr_layer::Layer;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use wayland::{News, Pane, Stats, Tuning, Wayland};
+use wayland::{News, Pane, Plan, Stats, Tuning, Wayland};
 
 /// Longest step the simulation takes at once. Keeps a stall from flinging flakes around.
 const MAX_STEP: f32 = 0.05;
@@ -71,12 +75,15 @@ struct Monitor {
     info: MonitorInfo,
     scene: Scene,
     painter: Painter,
+    /// What the GPU needs to know of the painter.
+    stage: Option<Stage>,
     /// None while the snow is hidden. A surface that shows nothing still costs something, and keeps
     /// fullscreen games from getting the screen to themselves.
     panes: Vec<Pane>,
 }
 
 struct App {
+    gpu: Option<Rc<Gpu>>,
     config: SnowConfig,
     world: World,
     monitors: Vec<Monitor>,
@@ -112,6 +119,7 @@ impl App {
                 self.monitors.push(Monitor {
                     scene: Scene::new(origin, info.width, info.height, config, self.seed),
                     painter: Painter::new(config, info.scale),
+                    stage: None,
                     info: info.clone(),
                     panes: Vec::new(),
                 });
@@ -140,22 +148,22 @@ impl App {
             monitor
                 .panes
                 .retain(|pane| layers.contains(&(pane.layer, pane.part)));
+            let output = wayland.output(&monitor.info.name);
             for &(layer, part) in layers {
                 if monitor.panes.iter().any(|pane| pane.layer == layer) {
                     continue;
                 }
-                let output = wayland.output(&monitor.info.name);
                 // A monitor that was just plugged in may not have a name yet. Try again next time.
                 if output.is_some() || monitor.info.name.is_empty() {
-                    let scale = monitor.info.scale;
-                    monitor.panes.push(Pane::open(
-                        wayland,
-                        hyprland::NAMESPACE,
-                        output.as_ref(),
+                    let plan = Plan {
+                        namespace: hyprland::NAMESPACE,
+                        output: output.as_ref(),
                         layer,
                         part,
-                        scale,
-                    ));
+                        scale: monitor.info.scale,
+                    };
+                    let pane = Pane::open(wayland, self.gpu.as_ref(), plan);
+                    monitor.panes.push(pane);
                 }
             }
         }
@@ -169,11 +177,8 @@ impl App {
             // Everything looks different now, so start from an empty buffer too.
             let scale = monitor.painter.scale();
             monitor.painter = Painter::new(&self.config, scale);
-            for pane in &mut monitor.panes {
-                if let Some(size) = pane.size {
-                    pane.resize(size, pane.scale);
-                }
-            }
+            monitor.stage = None;
+            monitor.panes.iter_mut().for_each(Pane::start_over);
         }
     }
 
@@ -184,6 +189,7 @@ impl App {
                 self.idle = *idle;
                 return true;
             }
+            News::Outputs => return true,
             News::Size(surface, _)
             | News::Scale(surface, _)
             | News::Ready(surface)
@@ -199,22 +205,19 @@ impl App {
         match news {
             News::Size(_, size) => {
                 pane.resize(size, pane.scale);
-                monitor
-                    .scene
-                    .resize(size.0 as f32, size.1 as f32, &self.config);
+                let (width, height) = (size.0 as f32, size.1 as f32);
+                monitor.scene.resize(width, height, &self.config);
             }
-            News::Scale(_, scale) => {
-                pane.scale = scale;
-                if let Some(size) = pane.size {
-                    pane.resize(size, scale);
-                }
-            }
+            News::Scale(_, scale) => match pane.size {
+                Some(size) => pane.resize(size, scale),
+                None => pane.scale = scale,
+            },
             News::Ready(_) => pane.waiting = false,
             News::Closed(_) => {
                 monitor.panes.remove(index);
                 return true;
             }
-            News::Idle(_) => {}
+            News::Idle(_) | News::Outputs => {}
         }
         false
     }
@@ -228,7 +231,7 @@ impl App {
         self.monitors
             .iter()
             .flat_map(|monitor| &monitor.panes)
-            .any(|pane| pane.size.is_some() && !pane.waiting)
+            .any(Pane::ready)
     }
 
     fn draw(
@@ -240,7 +243,7 @@ impl App {
         stats: &mut Stats,
     ) {
         for monitor in &mut self.monitors {
-            if !monitor.scene.active() || !monitor.panes.iter().any(|pane| !pane.waiting) {
+            if !monitor.scene.active() || !monitor.panes.iter().any(Pane::ready) {
                 continue;
             }
             let began = Instant::now();
@@ -252,12 +255,13 @@ impl App {
                 .filter(|pane| pane.scale != monitor.painter.scale())
             {
                 monitor.painter = Painter::new(&self.config, pane.scale);
+                monitor.stage = None;
             }
             monitor
                 .painter
                 .update_piles(&monitor.scene, &self.config, now);
             monitor.scene.piles_changed = false;
-            for pane in monitor.panes.iter_mut().filter(|pane| !pane.waiting) {
+            for pane in monitor.panes.iter_mut().filter(|pane| pane.ready()) {
                 let items = monitor.painter.arrange(
                     &monitor.scene,
                     &self.config,
@@ -266,7 +270,8 @@ impl App {
                     pane.shown(),
                     pane.part,
                 );
-                pane.show(&monitor.painter, items, self.tuning, stats);
+                let stage = &mut monitor.stage;
+                pane.show(&monitor.painter, stage, items, self.tuning, stats);
             }
             if !monitor.scene.active() {
                 // It has just faded out completely.
@@ -280,15 +285,26 @@ impl App {
 fn main() {
     let config = config::load(cli::Args::parse());
     hyprland::TRACK_CURSOR.store(config.cursor, Ordering::Relaxed);
-    let damage: String = setting("SNOW_DAMAGE").unwrap_or_else(|| "32:64".into());
+    let damage: String = setting("SNOW_DAMAGE").unwrap_or_else(|| "64:64".into());
     let tuning = Tuning {
         bands: damage
             .split_once(':')
             .map(|(band, gap)| (band.parse().expect("a height"), gap.parse().expect("a gap"))),
-        still: setting("SNOW_STILL").unwrap_or(0.75),
+        still: setting("SNOW_STILL"),
     };
     let (mut wayland, mut queue) = Wayland::connect(setting("SNOW_IDLE").map(Duration::from_secs));
+    let gpu = match setting::<String>("SNOW_BACKEND").as_deref() {
+        Some("shm") => None,
+        _ => Gpu::open(&wayland.connection)
+            .inspect_err(|error| eprintln!("drawing on the processor: {error}"))
+            .ok(),
+    };
+    let print = std::env::var_os("SNOW_STATS").is_some();
+    if let Some(gpu) = gpu.as_ref().filter(|_| print) {
+        eprintln!("drawing with {}", gpu.name());
+    }
     let mut app = App {
+        gpu,
         config,
         world: World::default(),
         monitors: Vec::new(),
@@ -301,7 +317,6 @@ fn main() {
     let (mut last, mut next) = (Instant::now(), Instant::now());
     let mut time = 0.0f64;
     let mut stats = Stats::default();
-    let print = std::env::var_os("SNOW_STATS").is_some();
 
     loop {
         let active = app.active();
@@ -426,7 +441,7 @@ mod tests {
             gusts: 2.0,
             ..SnowConfig::default()
         };
-        for (band, gap, still) in [(32, 64, 0.75), (16, 0, 0.0), (48, 200, 1.5)] {
+        for (band, gap, still) in [(64, 64, None), (16, 0, Some(0.0)), (48, 200, Some(1.5))] {
             let mut scene = Scene::new((0.0, 0.0), SIZE.0 as f32, SIZE.1 as f32, &config, 7);
             let window = |x: f32| WindowRect {
                 id: 1,
@@ -508,7 +523,7 @@ mod tests {
             }
             let share = covered as f64 / 1500.0 / count as f64 * 100.0;
             println!(
-                "bands {band}:{gap}, still {still}: {share:.1} % of the screen per frame, always correct"
+                "bands {band}:{gap}, still {still:?}: {share:.1} % of the screen per frame, always correct"
             );
             assert!(share < 60.0, "the damage is not partial at all");
         }

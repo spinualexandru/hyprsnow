@@ -182,6 +182,16 @@ impl PileArt {
         self.rect
     }
 
+    /// Row by row, from the top left corner of [`Self::rect`].
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    /// How opaque it is, from 0 to 1.
+    pub fn strength(&self) -> f32 {
+        self.strength
+    }
+
     /// Draws whatever changed since the last time, and adds it to `touched`.
     pub fn update(
         &mut self,
