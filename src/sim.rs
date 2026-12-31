@@ -5,6 +5,7 @@
 
 use crate::config::{SnowConfig, SnowLayer};
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 
 /// Width of one column of a snow pile, in pixels.
 pub const BIN: f32 = 4.0;
@@ -430,6 +431,8 @@ pub struct Pile {
     awake: Vec<f32>,
     /// Snow that slid off the left and the right ends and has not turned into clumps yet.
     shed: (f32, f32),
+    /// The same for snow that was shaken off.
+    crumbs: f32,
     /// Average height change since the pile was last drawn.
     drift: f32,
     /// Time since the last round of growing and melting.
@@ -443,7 +446,7 @@ pub struct Pile {
 
 impl Pile {
     fn new(key: PileKey, x: f32, y: f32, width: f32, max_height: f32) -> Self {
-        let count = (width / BIN).ceil().max(1.0) as usize;
+        let count = Self::columns(width);
         let mut pile = Self {
             key,
             x,
@@ -462,6 +465,7 @@ impl Pile {
             runs: Vec::new(),
             awake: vec![0.0; count],
             shed: (0.0, 0.0),
+            crumbs: 0.0,
             drift: 0.0,
             // Spread the work of several piles over several frames.
             season: match key {
@@ -506,8 +510,30 @@ impl Pile {
         }
     }
 
+    fn columns(width: f32) -> usize {
+        (width / BIN).ceil().max(1.0) as usize
+    }
+
+    /// Moves the left end by `dx` and leaves the right end and the snow where they are.
+    fn pull(&mut self, dx: f32) {
+        let at = |i: f32| {
+            let column = (i >= 0.0).then(|| self.bins.get(i as usize)).flatten();
+            column.copied().unwrap_or(0.0)
+        };
+        let sample = |i: usize| {
+            let place = i as f32 + dx / BIN;
+            lerp(
+                at(place.floor()),
+                at(place.floor() + 1.0),
+                place - place.floor(),
+            )
+        };
+        self.bins = (0..Self::columns(self.width - dx)).map(sample).collect();
+        self.resize(self.width - dx);
+    }
+
     fn resize(&mut self, width: f32) {
-        let count = (width / BIN).ceil().max(1.0) as usize;
+        let count = Self::columns(width);
         self.bins.resize(count, 0.0);
         self.open.resize(count, true);
         self.awake.resize(count, 0.0);
@@ -555,7 +581,7 @@ impl Pile {
     /// All the snow that belongs to this pile, in square pixels.
     #[allow(dead_code)]
     pub fn volume(&self) -> f32 {
-        self.bins.iter().sum::<f32>() * BIN + self.shed.0 + self.shed.1
+        self.bins.iter().sum::<f32>() * BIN + self.shed.0 + self.shed.1 + self.crumbs
     }
 
     /// Adds a flake that brings `area` square pixels of snow to `x`. The closer the pile is to its
@@ -1564,7 +1590,7 @@ impl Scene {
             if gone {
                 // The window closed while we could see it, so its snow has nothing to sit on.
                 if self.piles[index].present {
-                    self.avalanche(index, 1.0, (0.0, 0.0), cfg);
+                    self.avalanche(index, 0..usize::MAX, 1.0, (0.0, 0.0), cfg);
                 }
                 self.piles.swap_remove(index);
             } else {
@@ -1600,22 +1626,46 @@ impl Scene {
             return;
         };
 
-        let (dx, dy) = (x - self.piles[index].x, y - self.piles[index].y);
+        let pile = &self.piles[index];
+        let (dx, dy) = (x - pile.x, y - pile.y);
+        let (count, present) = (pile.bins.len(), pile.present);
+        let resized = (pile.width - width).abs() > 0.5;
+        // Somebody resizes the window at its left edge. The snow on it stays where it is.
+        let pulled = resized && (x + width - pile.x - pile.width).abs() < 0.5;
+        let ride = if pulled { (0.0, dy) } else { (dx, dy) };
+        // A new layout, for example.
+        let leapt = ride.0.hypot(ride.1) >= LEAP;
+
         // While the ledge is out of sight, its snow just comes along.
-        if self.piles[index].present {
-            if dx.hypot(dy) < LEAP {
-                self.piles[index].moved.0 += dx;
-                self.piles[index].moved.1 += dy;
-            } else {
-                // A new layout, for example. Everything stays behind.
-                self.avalanche(index, 1.0, (0.0, 0.0), cfg);
-                self.piles[index].bins.fill(0.0);
-                self.piles[index].velocity = (0.0, 0.0);
-                // Flakes that had just settled on it fall too, instead of riding along.
-                for flake in &mut self.flakes {
-                    if matches!(flake.state, State::Landed { key: on, .. } if on == key) {
-                        flake.release();
-                    }
+        if present && !leapt {
+            self.piles[index].moved.0 += ride.0;
+            self.piles[index].moved.1 += ride.1;
+        }
+        // Whatever has no ledge under it any more falls from where it was.
+        let lost = if leapt {
+            0..count
+        } else if pulled {
+            0..((dx / BIN).ceil().max(0.0) as usize).min(count)
+        } else {
+            Pile::columns(width).min(count)..count
+        };
+        if present && !lost.is_empty() {
+            self.avalanche(index, lost, 1.0, (0.0, 0.0), cfg);
+        }
+        if present && leapt {
+            self.piles[index].velocity = (0.0, 0.0);
+        }
+        for flake in &mut self.flakes {
+            if let State::Landed {
+                key: on, offset, ..
+            } = &mut flake.state
+                && *on == key
+            {
+                if leapt {
+                    // Flakes that had just settled on it fall too, instead of riding along.
+                    flake.release();
+                } else if pulled {
+                    *offset -= dx;
                 }
             }
         }
@@ -1623,7 +1673,9 @@ impl Scene {
         let pile = &mut self.piles[index];
         pile.x = x;
         pile.y = y;
-        if (pile.width - width).abs() > 0.5 {
+        if pulled {
+            pile.pull(dx);
+        } else if resized {
             pile.resize(width);
         }
         pile.max_height = max_height;
@@ -1650,22 +1702,33 @@ impl Scene {
             // So much in a fifth of a second, however many steps that takes.
             let lost = ((velocity.0.hypot(velocity.1) - 250.0) / 900.0).clamp(0.0, 1.0);
             if lost > 0.0 && pile.present {
-                self.avalanche(index, 1.0 - (1.0 - lost).powf(dt / 0.2), velocity, cfg);
+                let share = 1.0 - (1.0 - lost).powf(dt / 0.2);
+                self.avalanche(index, 0..usize::MAX, share, velocity, cfg);
             }
         }
     }
 
-    /// Shakes a share of a pile off a ledge that moves at `velocity`. It does not keep up with it.
-    fn avalanche(&mut self, index: usize, share: f32, velocity: (f32, f32), cfg: &SnowConfig) {
+    /// Shakes a share of some `columns` of a pile off a ledge that moves at `velocity`. The snow does
+    /// not keep up with it.
+    fn avalanche(
+        &mut self,
+        index: usize,
+        columns: Range<usize>,
+        share: f32,
+        velocity: (f32, f32),
+        cfg: &SnowConfig,
+    ) {
         let pile = &mut self.piles[index];
-        let total: f32 = pile.bins.iter().sum::<f32>() * BIN * share;
+        let columns = columns.start..columns.end.min(pile.bins.len());
+        let total: f32 = pile.bins[columns.clone()].iter().sum::<f32>() * BIN * share;
         // A few big lumps cost less to draw than many small ones, and nothing gets lost.
         let room = DEBRIS_MAX.saturating_sub(self.debris.len()).max(1);
         let lump = (total / room as f32).max(clump_area(cfg));
         let throw_x = (velocity.0 * 0.3).clamp(-160.0, 160.0);
         let throw_y = (velocity.1 * 0.3).clamp(-120.0, 60.0);
-        let mut carried = 0.0;
-        for (i, height) in pile.bins.iter_mut().enumerate() {
+        let mut carried = std::mem::take(&mut pile.crumbs);
+        for i in columns {
+            let height = &mut pile.bins[i];
             let top = pile.y - *height;
             carried += *height * BIN * share;
             *height *= 1.0 - share;
@@ -1683,7 +1746,7 @@ impl Scene {
             }
         }
         // Too little for a clump. It goes with the next one.
-        pile.shed.0 += carried;
+        pile.crumbs = carried;
         self.piles_changed = true;
     }
 
@@ -1815,7 +1878,8 @@ impl Scene {
             let flung = pile.stir(dt, stroke);
             if let Some(Stroke { to, velocity, .. }) = stroke.filter(|_| flung > 0.0) {
                 // A lot of snow comes in bigger clumps and not in more of them.
-                let count = (flung / (lump * 1.5)).ceil().min(THROW_MAX) as usize;
+                let room = DEBRIS_MAX.saturating_sub(debris.len() + loose.len()).max(1);
+                let count = ((flung / (lump * 1.5)).ceil().min(THROW_MAX) as usize).min(room);
                 let sizes: Vec<f32> = (0..count).map(|_| rng.range(-1.2, 1.2).exp()).collect();
                 let total: f32 = sizes.iter().sum();
                 let up = (60.0 + 0.35 * velocity.0.hypot(velocity.1)).min(450.0);
@@ -1838,7 +1902,8 @@ impl Scene {
                 (&mut pile.shed.0, pile.x, -1.0),
                 (&mut pile.shed.1, pile.x + pile.width, 1.0),
             ] {
-                while *shed >= lump && pile.present {
+                // If there is too much going on already, it waits.
+                while *shed >= lump && pile.present && debris.len() + loose.len() < DEBRIS_MAX {
                     *shed -= lump;
                     loose.push(Loose {
                         x: x + side * rng.range(0.0, 3.0),
@@ -2388,6 +2453,82 @@ mod tests {
         let windows = [window(1, 900.0, 400.0, 800.0, 300.0)];
         scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
         assert!(scene.piles[1].is_empty() && scene.debris.len() > 50);
+    }
+
+    #[test]
+    fn a_window_that_loses_some_of_its_snow_loses_it_everywhere() {
+        let (mut scene, cfg) = quiet_scene();
+        // So little that no frame shakes off whole clumps only.
+        scene.piles[1].bins.fill(2.0);
+        let mut fallen = Vec::new();
+        for frame in 0..60 {
+            // 500 px/s, which shakes a part of it off.
+            let x = 200.0 + frame as f32 * 500.0 / 60.0;
+            let windows = [window(1, x, 400.0, 800.0, 300.0)];
+            scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+            let known = scene.debris.len();
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
+            fallen.extend(scene.debris.iter().skip(known).map(|clump| clump.x - x));
+        }
+        assert!(fallen.len() > 40, "{}", fallen.len());
+        let near_the_end = fallen.iter().filter(|x| **x < 10.0).count() as f32;
+        let share = near_the_end / fallen.len() as f32;
+        assert!(share < 0.08, "{share} of it at the left end");
+    }
+
+    #[test]
+    fn snow_stays_where_it_is_when_a_window_is_resized() {
+        let hill = |x: f32| 4.0 + 3.0 * ((x - 200.0) / 60.0).sin();
+        let heaped = || {
+            let (mut scene, cfg) = quiet_scene();
+            for i in 0..200 {
+                scene.piles[1].bins[i] = hill(200.0 + (i as f32 + 0.5) * BIN);
+            }
+            (scene, cfg)
+        };
+        // How far the left and the right edge go in the end, and how much of the window is left.
+        for (left, right) in [(-90.0, 0.0), (90.0, 0.0), (0.0, 90.0), (0.0, -90.0)] {
+            let (mut scene, cfg) = heaped();
+            let before = all_snow(&scene);
+            for step in 1..=30 {
+                let part = step as f32 / 30.0;
+                let (x, end) = (200.0 + left * part, 1000.0 + right * part);
+                let windows = [window(1, x, 400.0, end - x, 300.0)];
+                scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+            }
+            let pile = &scene.piles[1];
+            for x in [320.0, 500.0, 700.0, 880.0] {
+                let height = pile.height_at(x);
+                assert!(
+                    (height - hill(x)).abs() < 0.6,
+                    "{left} {right}: {height} instead of {} at {x}",
+                    hill(x)
+                );
+            }
+            let kept = all_snow(&scene) / before;
+            assert!((kept - 1.0).abs() < 0.01, "{left} {right}: {kept} is left");
+            // What was on the part that went away falls from there and not from the new end.
+            let cut = left > 0.0 || right < 0.0;
+            assert_eq!(scene.debris.len() > 10, cut, "{left} {right}");
+            let at = |clump: &Flake| clump.x < 295.0 || clump.x > 905.0;
+            assert!(scene.debris.iter().all(at), "{left} {right}");
+        }
+    }
+
+    #[test]
+    fn there_is_a_limit_to_loose_clumps_and_the_rest_waits() {
+        let (mut scene, cfg) = quiet_scene();
+        scene.piles[1].max_height = 400.0;
+        scene.piles[1].bins.fill(300.0);
+        let before = all_snow(&scene);
+        for frame in 0..240 {
+            scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
+            assert!(scene.debris.len() <= DEBRIS_MAX, "{}", scene.debris.len());
+            if frame == 10 {
+                let kept = all_snow(&scene) / before;
+                assert!((kept - 1.0).abs() < 0.01, "{kept} is left");
+            }
+        }
     }
 
     #[test]
