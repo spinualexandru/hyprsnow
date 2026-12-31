@@ -1,9 +1,8 @@
 //! Renders a scene into memory with the same renderer settings the app runs with.
 
 use crate::config::SnowConfig;
-use crate::render::SnowCanvas;
+use crate::render::{Handles, SnowCanvas};
 use crate::sim::Scene;
-use crate::sprites::Sprites;
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
 use iced::widget::canvas::{self, Program};
@@ -115,7 +114,7 @@ impl Shot {
 pub fn draw(
     renderer: &mut Renderer,
     scene: &Scene,
-    sprites: &Sprites,
+    sprites: &Handles,
     cfg: &SnowConfig,
     time: f64,
     scale: f32,

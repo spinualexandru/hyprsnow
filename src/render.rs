@@ -4,10 +4,11 @@
 //! cache that the app clears a few times a second.
 
 use crate::config::SnowConfig;
-use crate::sim::{BIN, Kind, Pile, Scene, State, noise3};
-use crate::sprites::Sprites;
+use crate::sim::{BIN, Flake, Kind, Pile, Scene, noise3};
+use crate::sprites::{Level, Picture, Sprites};
 use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame, Geometry, Path, gradient};
+use iced::widget::image::Handle;
 use iced::{Color, Point, Rectangle, Renderer, Theme};
 
 /// Width of the soft top edge of a pile, in pixels.
@@ -15,9 +16,81 @@ const FEATHER: f32 = 1.6;
 /// Depth over which a pile shades from white to a cool shadow.
 const SHADE_DEPTH: f32 = 14.0;
 
+/// The pictures of the flakes in the form iced wants them.
+pub struct Handles(Vec<(Option<Kind>, Picture, Vec<Handle>)>);
+
+impl Handles {
+    pub fn new(cfg: &SnowConfig) -> Self {
+        let set = |(kind, picture): (Option<Kind>, Picture)| {
+            let handles = picture.levels.iter().map(handle).collect();
+            (kind, picture, handles)
+        };
+        Self(Sprites::new(cfg).into_pictures().map(set).collect())
+    }
+
+    /// The picture for a flake of `radius` logical pixels, or for a glint, and half the size to
+    /// draw it at.
+    fn fit(&self, kind: Option<Kind>, radius: f32, scale: f32) -> (&Handle, f32) {
+        let found = self.0.iter().find(|(known, ..)| *known == kind);
+        let (_, picture, handles) = found.unwrap_or(&self.0[0]);
+        let (level, half) = picture.fit(radius, scale);
+        (&handles[level], half)
+    }
+}
+
+/// Iced wants colors that are not multiplied by their opacity. That goes for texels that nobody can
+/// see as well: they are blended with their neighbours, and black ones would draw a dark rim.
+fn handle(level: &Level) -> Handle {
+    let size = level.size as isize;
+    let mut bytes = Vec::with_capacity(level.pixels.len() * 4);
+    for (i, pixel) in level.pixels.iter().enumerate() {
+        let mut from = pixel.to_be_bytes().map(u32::from);
+        if from[0] == 0 {
+            let (x, y) = (i as isize % size, i as isize / size);
+            let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)));
+            for (x, y) in near.filter(|(x, y)| (0..size).contains(x) && (0..size).contains(y)) {
+                let other = level.pixels[(y * size + x) as usize].to_be_bytes();
+                (0..4).for_each(|c| from[c] += other[c] as u32);
+            }
+        }
+        let color = |c: usize| (from[c] * 255 / from[0].max(1)).min(255) as u8;
+        bytes.extend([color(1), color(2), color(3), (pixel >> 24) as u8]);
+    }
+    Handle::from_rgba(size as u32, size as u32, bytes)
+}
+
+/// How a canvas has to draw an image to come as close as it can to `matrix`: its width and height,
+/// and the angle to turn it by. A canvas cannot do any matrix, only turn and stretch, and the two
+/// renderers do not even agree on the order: on the graphics card, iced stretches last.
+fn stretched(matrix: [f32; 4], stretch_last: bool) -> (f32, f32, f32) {
+    let [mut a, b, mut c, d] = matrix;
+    if a * d - b * c < 0.0 {
+        // It cannot mirror an image either. Petals and leaves look the same mirrored.
+        (a, c) = (-a, -c);
+    }
+    let slant = if stretch_last {
+        c * d - a * b
+    } else {
+        a * c - b * d
+    };
+    let angle = 0.5 * (2.0 * slant).atan2(a * a + d * d - b * b - c * c);
+    let (sin, cos) = angle.sin_cos();
+    let (width, height) = if stretch_last {
+        (a * cos - b * sin, c * sin + d * cos)
+    } else {
+        (a * cos + c * sin, d * cos - b * sin)
+    };
+    let turn = if width + height < 0.0 {
+        std::f32::consts::PI
+    } else {
+        0.0
+    };
+    (width.abs(), height.abs(), angle + turn)
+}
+
 pub struct SnowCanvas<'a> {
     pub scene: &'a Scene,
-    pub sprites: &'a Sprites,
+    pub sprites: &'a Handles,
     /// Only the surface with nearby flakes draws the accumulated snow.
     pub piles: Option<&'a canvas::Cache>,
     pub config: &'a SnowConfig,
@@ -149,33 +222,24 @@ impl SnowCanvas<'_> {
         }
     }
 
-    fn draw_sprite(
-        &self,
-        frame: &mut Frame,
-        kind: Kind,
-        center: Point,
-        radius: f32,
-        rotation: f32,
-        opacity: f32,
-    ) {
-        let Point { x, y } = center;
-        let Some((handle, half)) = self.sprites.flake(kind, radius, self.scale) else {
-            return;
-        };
+    fn draw_flake(&self, frame: &mut Frame, flake: &Flake, opacity: f32, stretch_last: bool) {
+        let (handle, half) = self.sprites.fit(Some(flake.kind), flake.radius, self.scale);
         let bounds = frame.size();
+        let (x, y) = (flake.x, flake.y);
         if x + half < 0.0 || x - half > bounds.width || y + half < 0.0 || y - half > bounds.height {
             return;
         }
+        let (width, height, angle) = stretched(flake.pose().matrix, stretch_last);
         frame.draw_image(
             Rectangle {
-                x: x - half,
-                y: y - half,
-                width: half * 2.0,
-                height: half * 2.0,
+                x: x - half * width,
+                y: y - half * height,
+                width: half * 2.0 * width,
+                height: half * 2.0 * height,
             },
             canvas::Image::new(handle.clone())
-                .rotation(rotation)
-                .opacity(opacity),
+                .rotation(angle)
+                .opacity(flake.opacity(self.time) * opacity),
         );
     }
 
@@ -198,15 +262,15 @@ impl SnowCanvas<'_> {
             if height < 2.5 || !pile.is_open_at(x) {
                 continue;
             }
-            let size = 5.0 + 4.0 * glow;
+            let (handle, half) = self.sprites.fit(None, 2.5 + 2.0 * glow, self.scale);
             frame.draw_image(
                 Rectangle {
-                    x: x - size / 2.0,
-                    y: pile.y - height + 1.5 - size / 2.0,
-                    width: size,
-                    height: size,
+                    x: x - half,
+                    y: pile.y - height + 1.5 - half,
+                    width: half * 2.0,
+                    height: half * 2.0,
                 },
-                canvas::Image::new(self.sprites.glint().clone()).opacity(glow * opacity),
+                canvas::Image::new(handle.clone()).opacity(glow * opacity),
             );
         }
     }
@@ -243,38 +307,20 @@ impl<Message> canvas::Program<Message> for SnowCanvas<'_> {
         };
 
         let mut frame = Frame::new(renderer, bounds.size());
-        for flake in flakes {
-            // A flake resting on the snow is half sunk into it.
-            let squash = if matches!(flake.state, State::Landed { .. }) {
-                0.85
-            } else {
-                1.0
-            };
-            let rotation = match flake.kind {
-                Kind::Image(_) => flake.lean(),
-                _ => flake.rotation,
-            };
-            self.draw_sprite(
+        let clumps = if self.piles.is_some() {
+            &scene.debris[..]
+        } else {
+            &[]
+        };
+        for flake in flakes.iter().chain(clumps) {
+            self.draw_flake(
                 &mut frame,
-                flake.kind,
-                Point::new(flake.x, flake.y),
-                flake.radius * squash,
-                rotation,
-                flake.opacity(self.time) * opacity,
+                flake,
+                opacity,
+                matches!(renderer, Renderer::Primary(_)),
             );
         }
         if self.piles.is_some() {
-            for clump in &scene.debris {
-                let alpha = clump.opacity(self.time) * opacity;
-                self.draw_sprite(
-                    &mut frame,
-                    Kind::Dot,
-                    Point::new(clump.x, clump.y),
-                    clump.radius,
-                    0.0,
-                    alpha,
-                );
-            }
             for pile in scene.piles.iter().filter(|pile| pile.present) {
                 self.draw_sparkles(&mut frame, pile, opacity * pile.reveal);
             }
@@ -303,7 +349,7 @@ mod tests {
         ))
         .unwrap();
         let bounds = Rectangle::with_size(Size::new(scene.width, scene.height));
-        let (sprites, piles) = (Sprites::new(cfg), canvas::Cache::new());
+        let (sprites, piles) = (Handles::new(cfg), canvas::Cache::new());
         let snow = SnowCanvas {
             scene,
             sprites: &sprites,
@@ -330,6 +376,33 @@ mod tests {
             size.width as usize,
             pixels.chunks(4).map(|pixel| pixel[0]).collect(),
         )
+    }
+
+    #[test]
+    fn stretching_comes_close_to_the_real_thing() {
+        let mut rng = crate::sim::Rng::new(3);
+        for stretch_last in [true, false] {
+            for _ in 0..1000 {
+                // What a canvas can do has to come out exactly, everything else as well as it goes.
+                let (w, h) = (rng.range(0.2, 1.0), rng.range(0.2, 1.0));
+                let (sin, cos) = rng.range(-3.1, 3.1).sin_cos();
+                let exact = if stretch_last {
+                    [w * cos, -w * sin, h * sin, h * cos]
+                } else {
+                    [w * cos, -h * sin, w * sin, h * cos]
+                };
+                let (width, height, angle) = stretched(exact, stretch_last);
+                let (s, c) = angle.sin_cos();
+                let drawn = if stretch_last {
+                    [width * c, -width * s, height * s, height * c]
+                } else {
+                    [width * c, -height * s, width * s, height * c]
+                };
+                for (drawn, exact) in drawn.iter().zip(exact) {
+                    assert!((drawn - exact).abs() < 1e-3, "{drawn} instead of {exact}");
+                }
+            }
+        }
     }
 
     #[test]

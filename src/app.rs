@@ -2,9 +2,8 @@
 
 use crate::config::{self, SnowConfig, SnowLayer};
 use crate::hyprland::{self, MonitorInfo, World};
-use crate::render::SnowCanvas;
+use crate::render::{Handles, SnowCanvas};
 use crate::sim::{Cursor, Scene};
-use crate::sprites::Sprites;
 use iced::futures::StreamExt;
 use iced::widget::canvas::{self, Canvas};
 use iced::widget::space;
@@ -118,7 +117,7 @@ impl Pointer {
 
 pub struct App {
     config: SnowConfig,
-    sprites: Sprites,
+    sprites: Handles,
     outputs: Vec<Output>,
     world: World,
     pointer: Pointer,
@@ -146,7 +145,7 @@ pub fn boot(config: SnowConfig) -> (App, Task<Message>) {
         .map_or(1, |elapsed| elapsed.as_nanos() as u64);
 
     let app = App {
-        sprites: Sprites::new(&config),
+        sprites: Handles::new(&config),
         config,
         outputs: Vec::new(),
         world: World::default(),
@@ -328,7 +327,7 @@ impl App {
         hyprland::TRACK_CURSOR.store(self.config.cursor, Ordering::Relaxed);
 
         if old.color != self.config.color || old.image_paths != self.config.image_paths {
-            self.sprites = Sprites::new(&self.config);
+            self.sprites = Handles::new(&self.config);
         }
 
         for output in &mut self.outputs {

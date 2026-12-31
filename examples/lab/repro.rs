@@ -2,8 +2,8 @@
 
 use crate::config::SnowConfig;
 use crate::offscreen::{self, Shot};
+use crate::render::Handles;
 use crate::sim::{Cursor, Scene};
-use crate::sprites::Sprites;
 use iced::Color;
 
 const WIDTH: f32 = 960.0;
@@ -144,7 +144,7 @@ fn explain(shot: &Shot, scene: &Scene, scale: f32) {
 
 pub fn run(out: &str) {
     let cfg = config();
-    let sprites = Sprites::new(&cfg);
+    let sprites = Handles::new(&cfg);
     let (mut scene, mut time) = big_pile(&cfg);
     println!(
         "pile after 25 minutes: {:.0} px at the middle",
