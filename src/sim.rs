@@ -44,6 +44,11 @@ const WAVE_HEIGHT: f32 = 14.0;
 const SPILL: f32 = 0.8;
 /// The most clumps the pointer throws up in one step.
 const THROW_MAX: f32 = 14.0;
+/// Seconds over which the speed of a ledge is averaged. We do not hear about a dragged window in time
+/// with our steps, so from one to the next it stands still or leaps.
+const SWAY: f32 = 0.12;
+/// A ledge that is suddenly this far away was not dragged there.
+const LEAP: f32 = 120.0;
 /// Downward pull on loose clumps, in pixels per second squared.
 const GRAVITY: f32 = 900.0;
 
@@ -431,8 +436,9 @@ pub struct Pile {
     season: f32,
     /// Time that still has to be simulated.
     lag: f32,
-    /// When the ledge last moved.
-    moved_at: f64,
+    /// How far the ledge has moved since the last step, and how fast it moves on average.
+    moved: (f32, f32),
+    velocity: (f32, f32),
 }
 
 impl Pile {
@@ -463,7 +469,8 @@ impl Pile {
                 PileKey::Window(id) => (id >> 4) as u8 as f32 / 255.0 * SEASON,
             },
             lag: 0.0,
-            moved_at: f64::NEG_INFINITY,
+            moved: (0.0, 0.0),
+            velocity: (0.0, 0.0),
         };
         pile.find_runs();
         pile
@@ -1348,8 +1355,6 @@ pub struct Scene {
     ground_lift: f32,
     /// Where the pointer was in the last step.
     pointer: Option<(f32, f32)>,
-    /// The time of the last step.
-    clock: f64,
     rng: Rng,
 }
 
@@ -1368,7 +1373,6 @@ impl Scene {
             piles_changed: true,
             ground_lift: 0.0,
             pointer: None,
-            clock: 0.0,
             rng: Rng::new(seed),
         };
         scene.populate(cfg);
@@ -1597,23 +1601,16 @@ impl Scene {
         };
 
         let (dx, dy) = (x - self.piles[index].x, y - self.piles[index].y);
-        let jump = dx.hypot(dy);
-        if jump > 0.1 {
-            // Snow rides along when the ledge moves gently, and gets left behind when it is yanked away.
-            let elapsed = (self.clock - self.piles[index].moved_at).clamp(1.0 / 240.0, 0.25) as f32;
-            let speed = jump / elapsed;
-            let lost = if jump > 60.0 {
-                1.0
+        // While the ledge is out of sight, its snow just comes along.
+        if self.piles[index].present {
+            if dx.hypot(dy) < LEAP {
+                self.piles[index].moved.0 += dx;
+                self.piles[index].moved.1 += dy;
             } else {
-                // So much in a fifth of a second, however many steps that takes.
-                1.0 - (1.0 - ((speed - 250.0) / 900.0).clamp(0.0, 1.0)).powf(elapsed / 0.2)
-            };
-            self.piles[index].moved_at = self.clock;
-            if lost > 0.0 && self.piles[index].present {
-                self.avalanche(index, lost, (dx / elapsed, dy / elapsed), cfg);
-            }
-            if lost == 1.0 {
+                // A new layout, for example. Everything stays behind.
+                self.avalanche(index, 1.0, (0.0, 0.0), cfg);
                 self.piles[index].bins.fill(0.0);
+                self.piles[index].velocity = (0.0, 0.0);
                 // Flakes that had just settled on it fall too, instead of riding along.
                 for flake in &mut self.flakes {
                     if matches!(flake.state, State::Landed { key: on, .. } if on == key) {
@@ -1621,7 +1618,6 @@ impl Scene {
                     }
                 }
             }
-            self.piles[index].wake();
         }
 
         let pile = &mut self.piles[index];
@@ -1639,15 +1635,35 @@ impl Scene {
         }
     }
 
-    /// Shakes a share of a pile off, which stays behind while the ledge moves on at `velocity`.
+    /// Snow rides along with a ledge that moves gently. The faster it goes, the more stays behind.
+    fn carry(&mut self, dt: f32, cfg: &SnowConfig) {
+        let blend = 1.0 - (-dt / SWAY).exp();
+        for index in 0..self.piles.len() {
+            let pile = &mut self.piles[index];
+            let moved = std::mem::take(&mut pile.moved);
+            if moved != (0.0, 0.0) {
+                pile.wake();
+            }
+            pile.velocity.0 += (moved.0 / dt - pile.velocity.0) * blend;
+            pile.velocity.1 += (moved.1 / dt - pile.velocity.1) * blend;
+            let velocity = pile.velocity;
+            // So much in a fifth of a second, however many steps that takes.
+            let lost = ((velocity.0.hypot(velocity.1) - 250.0) / 900.0).clamp(0.0, 1.0);
+            if lost > 0.0 && pile.present {
+                self.avalanche(index, 1.0 - (1.0 - lost).powf(dt / 0.2), velocity, cfg);
+            }
+        }
+    }
+
+    /// Shakes a share of a pile off a ledge that moves at `velocity`. It does not keep up with it.
     fn avalanche(&mut self, index: usize, share: f32, velocity: (f32, f32), cfg: &SnowConfig) {
         let pile = &mut self.piles[index];
         let total: f32 = pile.bins.iter().sum::<f32>() * BIN * share;
         // A few big lumps cost less to draw than many small ones, and nothing gets lost.
         let room = DEBRIS_MAX.saturating_sub(self.debris.len()).max(1);
         let lump = (total / room as f32).max(clump_area(cfg));
-        let throw_x = (velocity.0 * -0.3).clamp(-160.0, 160.0);
-        let throw_y = (velocity.1 * -0.3).clamp(-120.0, 60.0);
+        let throw_x = (velocity.0 * 0.3).clamp(-160.0, 160.0);
+        let throw_y = (velocity.1 * 0.3).clamp(-120.0, 60.0);
         let mut carried = 0.0;
         for (i, height) in pile.bins.iter_mut().enumerate() {
             let top = pile.y - *height;
@@ -1685,6 +1701,8 @@ impl Scene {
         if !self.active() {
             return;
         }
+        let dt = dt.max(1e-4);
+        self.carry(dt, cfg);
 
         let wind = Wind::new(cfg);
         let cursor = cursor
@@ -1835,7 +1853,6 @@ impl Scene {
             *piles_changed |= pile.present && pile.restless();
         }
         self.pointer = cursor.map(|cursor| (cursor.x, cursor.y));
-        self.clock = time;
 
         for loose in loose {
             debris.push(Flake::clump(rng, cfg, loose));
@@ -2333,26 +2350,37 @@ mod tests {
     #[test]
     fn snow_rides_a_window_that_moves_gently_and_stays_behind_when_it_is_yanked_away() {
         // Seconds for a drag over 300 pixels, and the least and the most snow that may be left after it.
-        for (seconds, least, most) in [(3.0, 0.9, 1.0), (0.4, 0.05, 0.6), (0.2, 0.0, 0.05)] {
-            let (mut scene, cfg) = quiet_scene();
-            let before = all_snow(&scene);
-            let frames = (seconds * 60.0) as usize;
-            for frame in 0..=frames {
-                scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
-                let x = 200.0 + 300.0 * frame as f32 / frames as f32;
-                let windows = [window(1, x, 400.0, 800.0, 300.0)];
-                scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+        for (seconds, least, most) in [(2.0, 0.95, 1.0), (0.4, 0.05, 0.6), (0.2, 0.0, 0.05)] {
+            // Hyprland gets asked where the window is at its own pace: now and then twice between two
+            // steps and sometimes not at all, or only five times a second.
+            for pace in [1.0 / 60.0, 0.007, 0.0163, 0.023, 0.2] {
+                if pace > seconds / 3.0 {
+                    continue;
+                }
+                let (mut scene, cfg) = quiet_scene();
+                let before = all_snow(&scene);
+                let mut asked = 0.0;
+                for frame in 0..(seconds * 60.0) as usize + 60 {
+                    let time = frame as f32 / 60.0;
+                    while asked <= time {
+                        let x = 200.0 + 300.0 * (asked / seconds).min(1.0);
+                        let windows = [window(1, x, 400.0, 800.0, 300.0)];
+                        scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+                        asked += pace;
+                    }
+                    scene.step(1.0 / 60.0, time as f64, &cfg, None);
+                }
+                let left = scene.piles[1].volume() / before;
+                assert!(
+                    (least..=most).contains(&left),
+                    "{seconds} s, asked every {pace} s: {left} is left"
+                );
+                let kept = all_snow(&scene) / before;
+                assert!(
+                    (kept - 1.0).abs() < 0.01,
+                    "{seconds} s, asked every {pace} s: {kept} of the snow is left"
+                );
             }
-            let left = scene.piles[1].volume() / before;
-            assert!(
-                (least..=most).contains(&left),
-                "{seconds} s: {left} is left"
-            );
-            let kept = all_snow(&scene) / before;
-            assert!(
-                (kept - 1.0).abs() < 0.01,
-                "{seconds} s: {kept} of the snow is left"
-            );
         }
 
         // A new layout moves windows at once.
