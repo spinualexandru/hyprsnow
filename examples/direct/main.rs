@@ -285,7 +285,7 @@ impl App {
 fn main() {
     let config = config::load(cli::Args::parse());
     hyprland::TRACK_CURSOR.store(config.cursor, Ordering::Relaxed);
-    let damage: String = setting("SNOW_DAMAGE").unwrap_or_else(|| "64:64".into());
+    let damage: String = setting("SNOW_DAMAGE").unwrap_or_else(|| "64:128".into());
     let tuning = Tuning {
         bands: damage
             .split_once(':')
@@ -441,7 +441,7 @@ mod tests {
             gusts: 2.0,
             ..SnowConfig::default()
         };
-        for (band, gap, still) in [(64, 64, None), (16, 0, Some(0.0)), (48, 200, Some(1.5))] {
+        for (band, gap, still) in [(64, 128, None), (16, 0, Some(0.0)), (48, 200, Some(1.5))] {
             let mut scene = Scene::new((0.0, 0.0), SIZE.0 as f32, SIZE.1 as f32, &config, 7);
             let window = |x: f32| WindowRect {
                 id: 1,
