@@ -150,7 +150,8 @@ few times a second, so it keeps up when you drag or resize a window with the mou
 
 Unless `window_collision` is off, snow settles on the part of a window's top edge that you can actually see. An edge
 that is covered by a floating window or sits on a hidden workspace collects nothing, but keeps the snow it already had
-for when it comes back. The ledge follows your `general:border_size` and `decoration:rounding`.
+for when it comes back. The ledge follows your `general:border_size` and `decoration:rounding`,
+and the outer edge of the shadow when `decoration:shadow:sharp` is on.
 
 On a compositor other than Hyprland, hyprsnow still snows on the active output and piles snow at the bottom of the
 screen, as long as the compositor supports the layer shell protocol. There are no window ledges, no pointer effects and

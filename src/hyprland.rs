@@ -7,7 +7,7 @@
 //! This talks to Hyprland's sockets directly and reads only the JSON fields it needs, so a
 //! Hyprland release that adds or drops fields elsewhere does not break it.
 
-use crate::sim::{Decor, WindowRect};
+use crate::sim::{Decor, Shadow, WindowRect};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -187,6 +187,9 @@ fn workspace_name(workspace: &Value) -> &str {
 
 /// Border size and corner rounding. Asked for separately from the windows so that a Hyprland
 /// that renames these options costs us the fine positioning, not the windows.
+///
+/// A sharp shadow is drawn as a solid ring outside the border, so it counts as part of the
+/// edge the snow sits on. A soft one does not.
 fn fetch_decor() -> Decor {
     let replies = request(&[
         "getoption general:border_size",
@@ -195,6 +198,33 @@ fn fetch_decor() -> Decor {
     replies.map_or_else(Decor::default, |replies| Decor {
         border: option(&replies[0]),
         rounding: option(&replies[1]),
+        shadow: fetch_shadow(),
+    })
+}
+
+/// The sharp shadow, if there is one. Asked for on its own, so a Hyprland without these options
+/// still gets the border.
+fn fetch_shadow() -> Option<Shadow> {
+    parse_shadow(&request(&[
+        "getoption decoration:shadow:enabled",
+        "getoption decoration:shadow:sharp",
+        "getoption decoration:shadow:range",
+        "getoption decoration:shadow:offset",
+        "getoption decoration:shadow:scale",
+    ])?)
+}
+
+/// Reads the replies to [`fetch_shadow`]. `None` when the shadow is off or soft.
+fn parse_shadow(replies: &[Value]) -> Option<Shadow> {
+    let [enabled, sharp, range, offset, scale] = replies else {
+        return None;
+    };
+    let flag = |reply: &Value| reply["bool"].as_bool().unwrap_or(option(reply) != 0.0);
+    (flag(enabled) && flag(sharp)).then(|| Shadow {
+        range: option(range),
+        offset: (number(&offset["vec2"][0]), number(&offset["vec2"][1])),
+        // Hyprland never draws the shadow larger than its range makes it.
+        scale: option(scale).clamp(0.0, 1.0),
     })
 }
 
@@ -559,6 +589,35 @@ mod tests {
             visible(json!([fullscreen, opened_later, was_there_before])),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn only_a_sharp_shadow_counts() {
+        let replies = |enabled: bool, sharp: bool| {
+            [
+                json!({ "bool": enabled }),
+                json!({ "bool": sharp }),
+                json!({ "int": 6 }),
+                json!({ "vec2": [8, -10] }),
+                json!({ "float": 1.5 }),
+            ]
+        };
+        assert_eq!(parse_shadow(&replies(false, true)), None);
+        assert_eq!(parse_shadow(&replies(true, false)), None);
+        let shadow = Shadow {
+            range: 6.0,
+            offset: (8.0, -10.0),
+            scale: 1.0,
+        };
+        assert_eq!(parse_shadow(&replies(true, true)), Some(shadow));
+
+        // Flags can also come as numbers.
+        let mut numeric = replies(true, true);
+        numeric[0] = json!({ "int": 1 });
+        numeric[1] = json!({ "int": 1 });
+        assert_eq!(parse_shadow(&numeric), Some(shadow));
+        numeric[1] = json!({ "int": 0 });
+        assert_eq!(parse_shadow(&numeric), None);
     }
 
     #[test]
