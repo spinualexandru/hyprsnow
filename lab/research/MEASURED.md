@@ -1,5 +1,11 @@
 # What we have measured and built so far
 
+> This is what the synthesis was based on. Two things turned out differently later, see `../README.md`:
+>
+> - The rasteriser on the processor does *not* beat OpenGL ES. Measured in cycles instead of percent, and with
+>   Hyprland counted in, it costs far more, because Hyprland copies shared memory on every commit.
+> - Bands of 64 pixels are better than bands of 32.
+
 Machine: laptop, Intel iGPU, 2560x1600, Hyprland 0.57.2, isolated headless session. 60 fps, default settings (about 296
 sprites on screen). These are measurements, and they outrank anything a report assumes.
 
