@@ -297,7 +297,6 @@ pub struct Picture {
     /// How far the content reaches from its middle, in flake radii.
     reach: f32,
     /// Average color of the solid parts.
-    #[allow(dead_code)]
     pub tone: [f32; 3],
 }
 
@@ -491,7 +490,6 @@ impl Sprites {
         }
     }
 
-    #[allow(dead_code)]
     pub fn images(&self) -> &[Picture] {
         &self.images
     }

@@ -127,9 +127,9 @@ impl App {
             });
             let monitor = &mut self.monitors[index];
             monitor.scene.origin = (info.x, info.y);
-            monitor
-                .scene
-                .set_shown((config.show_on_fullscreen || !info.fullscreen) && !self.idle);
+            monitor.scene.set_shown(
+                (config.show_on_fullscreen || !info.fullscreen) && !info.dark && !self.idle,
+            );
             let world = &self.world;
             monitor.scene.set_windows(
                 &world.windows,

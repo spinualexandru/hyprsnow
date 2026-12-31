@@ -98,6 +98,8 @@ pub struct MonitorInfo {
     pub scale: f32,
     /// A window is in real fullscreen here, so the snow should get out of the way.
     pub fullscreen: bool,
+    /// The display is switched off.
+    pub dark: bool,
     /// Height of a bar reserved at the bottom of the monitor.
     pub reserved_bottom: f32,
     /// Number of surfaces owned by this process at each Wayland layer level.
@@ -126,6 +128,7 @@ impl World {
                 height: 1080.0,
                 scale: 1.0,
                 fullscreen: false,
+                dark: false,
                 reserved_bottom: 0.0,
                 surfaces: [0; 4],
             }],
@@ -377,6 +380,7 @@ fn parse_world(monitors: &Value, clients: &Value, layers: &Value, decor: Decor) 
                 scale,
                 fullscreen: shows(&monitor["activeWorkspace"])
                     || shows(&monitor["specialWorkspace"]),
+                dark: monitor["dpmsStatus"] == false,
                 reserved_bottom: number(&monitor["reserved"][3]),
                 surfaces: own_surfaces(layers, name),
             })
@@ -604,6 +608,20 @@ mod tests {
         let world = parse_world(&monitors(), &clients, &Value::Null, Decor::default()).unwrap();
         assert_eq!(world.alive, [1, 2, 3, 4, 5]);
         assert!(!world.monitors[0].fullscreen);
+    }
+
+    #[test]
+    fn a_display_is_on_unless_hyprland_says_otherwise() {
+        let mut monitors = monitors();
+        for (status, dark) in [
+            (json!(null), false),
+            (json!(true), false),
+            (json!(false), true),
+        ] {
+            monitors[0]["dpmsStatus"] = status;
+            let world = parse_world(&monitors, &json!([]), &Value::Null, Decor::default());
+            assert_eq!(world.unwrap().monitors[0].dark, dark);
+        }
     }
 
     #[test]

@@ -253,9 +253,9 @@ impl App {
             }
             output.scale = monitor.scale;
             output.scene.origin = (monitor.x, monitor.y);
-            output
-                .scene
-                .set_shown(self.config.show_on_fullscreen || !monitor.fullscreen);
+            output.scene.set_shown(
+                (self.config.show_on_fullscreen || !monitor.fullscreen) && !monitor.dark,
+            );
             output.scene.set_windows(
                 &self.world.windows,
                 &self.world.alive,
@@ -515,6 +515,7 @@ mod tests {
             height: 1080.0,
             scale: 1.0,
             fullscreen: false,
+            dark: false,
             reserved_bottom: 0.0,
             surfaces,
         };

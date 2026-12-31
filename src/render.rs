@@ -16,23 +16,45 @@ const FEATHER: f32 = 1.6;
 /// Depth over which a pile shades from white to a cool shadow.
 const SHADE_DEPTH: f32 = 14.0;
 
-/// The pictures of the flakes in the form iced wants them.
-pub struct Handles(Vec<(Option<Kind>, Picture, Vec<Handle>)>);
+/// The pictures of the flakes in the form iced wants them, and the colors of what they pile up to.
+pub struct Handles {
+    pictures: Vec<(Option<Kind>, Picture, Vec<Handle>)>,
+    /// Color of a pile at the surface and deep inside.
+    lit: [f32; 3],
+    shaded: [f32; 3],
+}
 
 impl Handles {
     pub fn new(cfg: &SnowConfig) -> Self {
+        let sprites = Sprites::new(cfg);
+        let snow = cfg.color.map(|channel| channel as f32 / 255.0);
+        let (mut lit, mut shaded) = (snow, [snow[0] * 0.78, snow[1] * 0.86, snow[2] * 0.97]);
+        let images = sprites.images();
+        if !images.is_empty() && snow == [1.0; 3] {
+            // Petals pile up to a heap of petals, not of snow. Light that has gone through several of them
+            // has a richer color.
+            let tone = [0, 1, 2].map(|c| {
+                images.iter().map(|image| image.tone[c]).sum::<f32>() / images.len() as f32
+            });
+            lit = tone.map(|channel| channel * 0.6 + 0.4);
+            shaded = tone.map(|channel| channel * channel);
+        }
         let set = |(kind, picture): (Option<Kind>, Picture)| {
             let handles = picture.levels.iter().map(handle).collect();
             (kind, picture, handles)
         };
-        Self(Sprites::new(cfg).into_pictures().map(set).collect())
+        Self {
+            pictures: sprites.into_pictures().map(set).collect(),
+            lit,
+            shaded,
+        }
     }
 
     /// The picture for a flake of `radius` logical pixels, or for a glint, and half the size to
     /// draw it at.
     fn fit(&self, kind: Option<Kind>, radius: f32, scale: f32) -> (&Handle, f32) {
-        let found = self.0.iter().find(|(known, ..)| *known == kind);
-        let (_, picture, handles) = found.unwrap_or(&self.0[0]);
+        let found = self.pictures.iter().find(|(known, ..)| *known == kind);
+        let (_, picture, handles) = found.unwrap_or(&self.pictures[0]);
         let (level, half) = picture.fit(radius, scale);
         (&handles[level], half)
     }
@@ -100,19 +122,13 @@ pub struct SnowCanvas<'a> {
 
 impl SnowCanvas<'_> {
     fn draw_pile(&self, frame: &mut Frame, pile: &Pile, opacity: f32) {
-        let [r, g, b] = self.config.color.map(|channel| channel as f32 / 255.0);
-        let lit = Color {
+        let color = |[r, g, b]: [f32; 3]| Color {
             r,
             g,
             b,
             a: opacity,
         };
-        let shaded = Color {
-            r: r * 0.78,
-            g: g * 0.86,
-            b: b * 0.97,
-            a: opacity,
-        };
+        let (lit, shaded) = (color(self.sprites.lit), color(self.sprites.shaded));
 
         // Snow surface, sampled at the middle of every column and smoothed a little. Past the
         // ends there is nothing, or more of the same where a wall holds the snow in.

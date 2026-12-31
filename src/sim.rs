@@ -943,9 +943,12 @@ pub struct Pose {
     pub back: bool,
 }
 
+/// The viewer looks up at what is falling, by this angle in radians. Most things fall lying flat, so seen
+/// straight from the side they would show little more than their edges.
+const LOOKING_UP: f32 = 0.5;
+
 /// A flake is a thin plate that turns about a level axis. One angle decides its outline, how it glides
-/// sideways and how fast it falls, so the three always agree. At 0 the plate lies flat in the air and
-/// the viewer sees its edge.
+/// sideways and how fast it falls, so the three always agree. At 0 the plate lies flat in the air.
 #[derive(Clone, Copy)]
 struct Tilt {
     phase: f32,
@@ -972,18 +975,18 @@ impl Tilt {
         let image = matches!(kind, Kind::Image(_));
         let star = matches!(kind, Kind::Crystal(_));
         let sign = if rng.chance(0.5) { 1.0 } else { -1.0 };
+        // An axis along the line of sight would hide the face for good.
+        let away = if rng.chance(0.5) { 0.0 } else { PI };
+        let across = away + sign * rng.range(0.2, 0.9);
+        let rocking = Some(rng.range(0.25, 0.6));
         let (swing, strouhal, yaw, thickness) = if image {
             let swing = (!rng.chance(0.6)).then(|| rng.range(0.5, 0.9));
-            let away = if rng.chance(0.5) { 0.0 } else { PI };
-            (swing, 0.16, away + sign * rng.range(0.3, 1.1), 0.2)
+            (swing, 0.16, across, 0.2)
+        } else if star {
+            (rocking, 0.05, across, 0.2)
         } else {
-            // Lumps are nearly as thick as they are wide. A star is as thin as a petal.
-            (
-                Some(rng.range(0.25, 0.6)),
-                0.05,
-                rng.range(0.0, TAU),
-                if star { 0.2 } else { 0.8 },
-            )
+            // Lumps are nearly as thick as they are wide.
+            (rocking, 0.05, rng.range(0.0, TAU), 0.8)
         };
         // Things turn once per so many of their own widths fallen. Capped, because it has to stay calm.
         let frequency = (strouhal * fall / (2.0 * radius)).clamp(0.12, 0.7);
@@ -1006,7 +1009,7 @@ impl Tilt {
 
     fn angle(&self) -> f32 {
         match self.swing {
-            Some(swing) if self.upright => PI * 0.5 + 1.4 * swing * self.phase.sin(),
+            Some(swing) if self.upright => PI * 0.5 - LOOKING_UP + 1.4 * swing * self.phase.sin(),
             Some(swing) => swing * self.phase.sin(),
             None => self.phase,
         }
@@ -1021,7 +1024,11 @@ impl Tilt {
     /// The average of the squared cosine of the angle.
     fn flatness(&self) -> f32 {
         match self.swing {
-            Some(swing) if self.upright => 0.5 * (1.4 * swing).sin().powi(2),
+            Some(swing) if self.upright => {
+                let rocked = 0.5 * (1.4 * swing).sin().powi(2);
+                let (sin, cos) = LOOKING_UP.sin_cos();
+                sin * sin * (1.0 - rocked) + cos * cos * rocked
+            }
             Some(swing) => 1.0 - 0.5 * swing.sin().powi(2),
             None => 0.5,
         }
@@ -1030,9 +1037,13 @@ impl Tilt {
     fn pose(&self, angle: f32) -> Pose {
         let (sin, cos) = angle.sin_cos();
         let (yaw_sin, yaw_cos) = self.yaw;
-        let [nx, ny, nz] = self.normal(angle);
-        // Where the plate's own axes end up on the screen.
-        let mut m = [yaw_cos, -cos * yaw_sin, 0.0, -sin];
+        let (up, level) = LOOKING_UP.sin_cos();
+        let seen = |[x, y, z]: [f32; 3]| [x, y * level - z * up, y * up + z * level];
+        let [nx, ny, nz] = seen(self.normal(angle));
+        // Where the plate's own axes end up: right, down and towards the viewer.
+        let [ax, ay, az] = seen([yaw_cos, 0.0, yaw_sin]);
+        let [bx, by, bz] = seen([-cos * yaw_sin, -sin, cos * yaw_cos]);
+        let mut m = [ax, bx, ay, by];
         // A plate with some thickness never gets thinner than that.
         let width = (nz * nz + self.thickness * self.thickness * (1.0 - nz * nz)).sqrt();
         let signed = if self.two_sided && nz < 0.0 {
@@ -1043,7 +1054,7 @@ impl Tilt {
         let slant = nx.hypot(ny);
         if slant > 1e-4 {
             let across = (nx / slant, ny / slant);
-            let own = (yaw_sin / slant, cos * yaw_cos / slant);
+            let own = (az / slant, bz / slant);
             let more = nz - signed;
             m[0] += more * across.0 * own.0;
             m[1] += more * across.0 * own.1;
@@ -1220,10 +1231,9 @@ impl Flake {
         let State::Landed { age, .. } = self.state else {
             return self.tilt.pose(angle);
         };
-        // Coming to rest, it lies down. A picture stays a little tipped, so that it can be seen.
+        // Coming to rest, it lies down.
         let flat = (angle / PI).round() * PI;
-        let settled = (age * 12.0).min(1.0) * if self.tilt.two_sided { 0.6 } else { 1.0 };
-        self.tilt.pose(lerp(angle, flat, settled))
+        self.tilt.pose(lerp(angle, flat, (age * 12.0).min(1.0)))
     }
 
     /// Opacity before the user's `max_opacity` is applied.
