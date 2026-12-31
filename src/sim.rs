@@ -159,6 +159,82 @@ pub struct WindowRect {
 pub struct Decor {
     pub border: f32,
     pub rounding: f32,
+    /// Only set for a sharp shadow. A soft one fades out and does not read as an edge.
+    pub shadow: Option<Shadow>,
+}
+
+/// A sharp shadow, which Hyprland draws as a solid box behind the window and its border.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub range: f32,
+    pub offset: (f32, f32),
+    /// Shrinks the box around its center, from 0 to 1.
+    pub scale: f32,
+}
+
+/// How far something reaches past each side of a window. Negative when it stops short of it.
+#[derive(Clone, Copy)]
+struct Reach {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Decor {
+    fn border_reach(&self) -> Reach {
+        Reach {
+            left: self.border,
+            right: self.border,
+            top: self.border,
+            bottom: self.border,
+        }
+    }
+
+    fn shadow_reach(&self, window: &WindowRect) -> Option<Reach> {
+        let shadow = self.shadow?;
+        let spread = self.border + shadow.range;
+        let side = |size: f32| spread - (1.0 - shadow.scale) * (size + spread * 2.0) / 2.0;
+        let (across, down) = (side(window.w), side(window.h));
+        let (dx, dy) = shadow.offset;
+        Some(Reach {
+            left: across - dx,
+            right: across + dx,
+            top: down - dy,
+            bottom: down + dy,
+        })
+    }
+
+    /// The box whose top edge the snow sits on: the shadow where it shows above the border,
+    /// otherwise the border.
+    fn ledge_reach(&self, window: &WindowRect) -> Reach {
+        self.shadow_reach(window)
+            .filter(|shadow| shadow.top > self.border)
+            .unwrap_or_else(|| self.border_reach())
+    }
+
+    /// Everything the window covers, border and shadow together.
+    fn cover_reach(&self, window: &WindowRect) -> Reach {
+        let border = self.border_reach();
+        self.shadow_reach(window).map_or(border, |shadow| Reach {
+            left: shadow.left.max(border.left),
+            right: shadow.right.max(border.right),
+            top: shadow.top.max(border.top),
+            bottom: shadow.bottom.max(border.bottom),
+        })
+    }
+
+    /// The line snow settles on, as its global start x, end x and y.
+    fn ledge(&self, window: &WindowRect) -> (f32, f32, f32) {
+        let reach = self.ledge_reach(window);
+        // Rounded corners curve away from the edge line, so snow only sits on the flat part.
+        let inset = self.rounding * 0.6;
+        (
+            window.x - reach.left + inset,
+            window.x + window.w + reach.right - inset,
+            window.y - reach.top,
+        )
+    }
 }
 
 fn occludes(above: &WindowRect, below: &WindowRect) -> bool {
@@ -171,21 +247,20 @@ fn occludes(above: &WindowRect, below: &WindowRect) -> bool {
 
 /// The parts of a window's top edge that no other window covers, as global x ranges.
 pub fn exposed_top(window: &WindowRect, all: &[WindowRect], decor: Decor) -> Vec<(f32, f32)> {
-    // Rounded corners curve away from the edge line, so snow only sits on the flat part.
-    let inset = decor.rounding * 0.6 - decor.border;
-    let edge_y = window.y - decor.border;
-    let mut segments = vec![(window.x + inset, window.x + window.w - inset)];
+    let (start, end, edge_y) = decor.ledge(window);
+    let mut segments = vec![(start, end)];
 
     for other in all {
         if other.id == window.id || !occludes(other, window) {
             continue;
         }
-        let top = other.y - decor.border;
-        let bottom = other.y + other.h + decor.border;
+        let reach = decor.cover_reach(other);
+        let top = other.y - reach.top;
+        let bottom = other.y + other.h + reach.bottom;
         if top >= edge_y - 1.0 || bottom <= edge_y - 1.0 {
             continue;
         }
-        let (cut_start, cut_end) = (other.x - decor.border, other.x + other.w + decor.border);
+        let (cut_start, cut_end) = (other.x - reach.left, other.x + other.w + reach.right);
         segments = segments
             .into_iter()
             .flat_map(|(start, end)| {
@@ -845,7 +920,8 @@ impl Scene {
         );
 
         for window in windows {
-            let y = window.y - decor.border - self.origin.1;
+            let (start, end, edge_y) = decor.ledge(window);
+            let y = edge_y - self.origin.1;
             // Too close to the top edge and there is no room for snow to be seen.
             if y < 6.0 || y > self.height - ground_lift - 2.0 {
                 continue;
@@ -863,9 +939,8 @@ impl Scene {
             if segments.is_empty() {
                 continue;
             }
-            let inset = decor.rounding * 0.6 - decor.border;
-            let x = window.x + inset - self.origin.0;
-            let width = window.w - inset * 2.0;
+            let x = start - self.origin.0;
+            let width = end - start;
             let key = PileKey::Window(window.id);
             self.place_pile(key, x, y, width, &segments, cfg.pile_height);
             seen.push(key);
@@ -1587,11 +1662,61 @@ mod tests {
         let decor = Decor {
             border: 2.0,
             rounding: 20.0,
+            shadow: None,
         };
         let target = window(1, 100.0, 300.0, 1000.0, 500.0);
         assert_eq!(
             exposed_top(&target, std::slice::from_ref(&target), decor),
             vec![(110.0, 1090.0)]
+        );
+    }
+
+    fn sharp_shadow(offset: (f32, f32), scale: f32) -> Decor {
+        Decor {
+            border: 3.0,
+            rounding: 0.0,
+            shadow: Some(Shadow {
+                range: 6.0,
+                offset,
+                scale,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_sharp_shadow_moves_the_ledge() {
+        let target = window(1, 100.0, 300.0, 1000.0, 1000.0);
+        let ledge = |offset, scale| sharp_shadow(offset, scale).ledge(&target);
+        let on_border = (97.0, 1103.0, 297.0);
+
+        assert_eq!(ledge((0.0, 0.0), 1.0), (91.0, 1109.0, 291.0));
+        // An offset moves the ring without making it wider.
+        assert_eq!(ledge((8.0, 0.0), 1.0), (99.0, 1117.0, 291.0));
+        assert_eq!(ledge((0.0, -10.0), 1.0), (91.0, 1109.0, 281.0));
+        // Pushed down or shrunk until it no longer shows above the border.
+        assert_eq!(ledge((8.0, 8.0), 1.0), on_border);
+        assert_eq!(ledge((0.0, 0.0), 0.97), on_border);
+
+        // The same scale takes less off a small window, so there the ring still shows.
+        let small = window(2, 100.0, 300.0, 182.0, 82.0);
+        let (start, end, y) = sharp_shadow((0.0, 0.0), 0.98).ledge(&small);
+        assert!((start - 93.0).abs() < 0.01, "start {start}");
+        assert!((end - 289.0).abs() < 0.01, "end {end}");
+        assert!((y - 292.0).abs() < 0.01, "y {y}");
+    }
+
+    #[test]
+    fn a_sharp_shadow_covers_the_windows_under_it() {
+        let tiled = window(1, 100.0, 300.0, 1000.0, 500.0);
+        let above = WindowRect {
+            rank: 2,
+            ..window(2, 400.0, 100.0, 300.0, 188.0)
+        };
+        let all = [tiled.clone(), above];
+        // The window ends above the edge, but its shadow hangs down over it.
+        assert_eq!(
+            exposed_top(&tiled, &all, sharp_shadow((8.0, 8.0), 1.0)),
+            vec![(97.0, 397.0), (717.0, 1103.0)]
         );
     }
 
