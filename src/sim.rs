@@ -1130,7 +1130,7 @@ impl Flake {
             let clusters = if radius < 3.0 { 0.4 } else { 0.75 };
             if cfg.crystals && radius >= 3.5 && rng.chance(0.12) {
                 Kind::Crystal(rng.index(3) as u8)
-            } else if rng.chance(clusters) {
+            } else if cfg.crystals && rng.chance(clusters) {
                 Kind::Cluster(rng.index(CLUSTER_SHAPES) as u8)
             } else if depth < 0.5 * depth_effect {
                 Kind::Soft
@@ -1187,8 +1187,12 @@ impl Flake {
             let size = lerp(cfg.size_min, cfg.size_max, rng.unit());
             (Kind::Image(rng.index(images) as u16), size)
         } else {
-            let radius = (loose.area / PI).sqrt();
-            (Kind::Cluster(rng.index(CLUSTER_SHAPES) as u8), radius)
+            let kind = if cfg.crystals {
+                Kind::Cluster(rng.index(CLUSTER_SHAPES) as u8)
+            } else {
+                Kind::Dot
+            };
+            (kind, (loose.area / PI).sqrt())
         };
         Self {
             x: loose.x,
@@ -2538,6 +2542,33 @@ mod tests {
                 let kept = all_snow(&scene) / before;
                 assert!((kept - 1.0).abs() < 0.01, "{kept} is left");
             }
+        }
+    }
+
+    #[test]
+    fn without_crystals_there_are_only_round_flakes() {
+        for crystals in [true, false] {
+            let (_, quiet) = quiet_scene();
+            let cfg = SnowConfig {
+                crystals,
+                size_max: 9.0,
+                intensity: 10,
+                ..quiet
+            };
+            let mut scene = scene(&cfg);
+            let windows = [window(1, 200.0, 400.0, 800.0, 300.0)];
+            scene.set_windows(&windows, &[1], Decor::default(), 0.0, &cfg);
+            // Far too much snow, so that clumps come loose as well.
+            scene.piles[1].max_height = 400.0;
+            scene.piles[1].bins.fill(300.0);
+            for frame in 0..30 {
+                scene.step(1.0 / 60.0, frame as f64 / 60.0, &cfg, None);
+            }
+            let ragged = |f: &&Flake| matches!(f.kind, Kind::Cluster(_) | Kind::Crystal(_));
+            let count = |flakes: &[Flake]| flakes.iter().filter(ragged).count();
+            assert!(scene.flakes.len() > 100 && scene.debris.len() > 10);
+            assert_eq!(count(&scene.flakes) > 0, crystals);
+            assert_eq!(count(&scene.debris) > 0, crystals);
         }
     }
 

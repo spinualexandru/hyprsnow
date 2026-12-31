@@ -68,7 +68,7 @@ pub struct SnowConfig {
     pub turbulence: f32,
     /// How strongly flakes differ by distance: size, speed, brightness and blur. 0 is flat.
     pub depth: f32,
-    /// Draw larger flakes as six-armed crystals.
+    /// Draw flakes as clusters of crystals, and a few as six-armed stars, instead of as dots.
     pub crystals: bool,
     pub color: [u8; 3],
     /// Tallest the snow gets on a window, in pixels. 0 turns accumulation off.
