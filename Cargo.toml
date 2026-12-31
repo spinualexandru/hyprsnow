@@ -26,6 +26,17 @@ winit-common = "=0.31.0-beta.2"
 name = "hyprsnow"
 path = "src/main.rs"
 
+# Only for `examples/lab`, the offscreen harness. All of these are already in the dependency tree.
 [dev-dependencies]
-# Gives the tests access to the headless software renderer.
-iced = { version = "0.14.0", features = ["advanced"] }
+iced = { version = "0.14.0", features = ["canvas", "smol", "image", "advanced", "wgpu"] }
+iced_wgpu = { version = "0.14.0", default-features = false, features = ["geometry", "image", "web-colors"] }
+iced_graphics = { version = "0.14.0", default-features = false }
+iced_renderer = { version = "0.14.0", default-features = false }
+png = "0.18"
+smithay-client-toolkit = { version = "0.20", default-features = false }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
+bytemuck = { version = "1", features = ["derive"] }
+khronos-egl = { version = "6", features = ["dynamic"] }
+glow = "0.16"
+libloading = "0.8"

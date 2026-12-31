@@ -11,8 +11,8 @@ use std::f32::consts::PI;
 const LEVELS: [u32; 4] = [12, 24, 48, 96];
 const CRYSTAL_SHAPES: usize = 3;
 
-#[derive(Clone, Copy)]
-enum Shape {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
     Dot,
     Soft,
     Bokeh,
@@ -22,7 +22,7 @@ enum Shape {
 
 impl Shape {
     /// The sprite is drawn this many flake radii wide, to leave room for its soft edge.
-    fn extent(self) -> f32 {
+    pub fn extent(self) -> f32 {
         match self {
             Shape::Dot => 1.0 / 0.7,
             Shape::Soft => 2.0,
@@ -102,7 +102,7 @@ fn sample(shape: Shape, x: f32, y: f32, size: u32) -> f32 {
 }
 
 /// Renders a sprite as straight-alpha RGBA.
-fn rasterize(shape: Shape, size: u32, color: [u8; 3]) -> Vec<u8> {
+pub fn rasterize(shape: Shape, size: u32, color: [u8; 3]) -> Vec<u8> {
     const SAMPLES: u32 = 3;
     let mut pixels = Vec::with_capacity((size * size * 4) as usize);
     for py in 0..size {

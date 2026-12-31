@@ -1591,12 +1591,23 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 name = "hyprsnow"
 version = "1.0.5"
 dependencies = [
+ "bytemuck",
  "clap",
+ "glow",
  "iced",
+ "iced_graphics",
  "iced_layershell",
+ "iced_renderer",
+ "iced_wgpu",
+ "khronos-egl",
+ "libloading",
  "mlua",
  "notify",
+ "png",
  "serde_json",
+ "smithay-client-toolkit 0.20.0",
+ "wayland-client",
+ "wayland-protocols",
  "winit-common",
  "winit-core",
 ]
