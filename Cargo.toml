@@ -9,6 +9,8 @@ categories = ["graphics", "command-line-utilities"]
 documentation = "https://github.com/spinualexandru/hyprsnow#readme"
 repository = "https://github.com/spinualexandru/hyprsnow"
 license = "MIT"
+# Experiments and research. Only the app gets published.
+exclude = ["/lab", "/examples"]
 
 [dependencies]
 iced = { version = "0.14.0", features = ["canvas", "smol", "image"] }
