@@ -90,29 +90,55 @@ impl SnowCanvas<'_> {
                 pile.y - end_height(end - 1),
             ));
 
-            for pair in points.windows(2) {
+            // Column borders sit on whole pixels, so that the software renderer has no partly
+            // covered pixels to blend twice there.
+            for point in &mut points {
+                point.x = (point.x * self.scale).round() / self.scale;
+            }
+
+            // How far below the surface the soft edge ends. It is FEATHER wide along the normal,
+            // which is a longer way straight down where the snow is steep.
+            let feathers: Vec<f32> = points
+                .windows(2)
+                .map(|pair| {
+                    let (ex, ey) = (pair[1].x - pair[0].x, pair[1].y - pair[0].y);
+                    FEATHER * ex.hypot(ey) / ex.max(0.001)
+                })
+                .collect();
+            // Room for the soft edge above each point. Both pieces that meet there use the same
+            // corner: with one corner each, a gap opens between them wherever the slope changes.
+            let headroom = |i: usize| {
+                let before = i.checked_sub(1).map_or(0.0, |i| feathers[i]);
+                let after = feathers.get(i).copied().unwrap_or(0.0);
+                before.max(after) * 0.5
+            };
+
+            for (i, pair) in points.windows(2).enumerate() {
                 let (a, b) = (pair[0], pair[1]);
-                if pile.y - a.y < 0.05 && pile.y - b.y < 0.05 {
+                if b.x <= a.x || (pile.y - a.y < 0.05 && pile.y - b.y < 0.05) {
                     continue;
                 }
-                // The gradient runs along the surface normal. Its first stretch fades in from
-                // nothing, which antialiases the edge and lets thin snow look thin.
+                // The gradient measures depth straight down from the surface, so it has the same
+                // value on both sides of a border. Its first stretch fades in from nothing,
+                // which antialiases the edge and lets thin snow look thin.
                 let (ex, ey) = (b.x - a.x, b.y - a.y);
-                let length = (ex * ex + ey * ey).sqrt().max(0.001);
+                let length = ex.hypot(ey);
                 let (nx, ny) = (-ey / length, ex / length);
-                let span = SHADE_DEPTH + FEATHER;
-                let top_a = Point::new(a.x - nx * FEATHER * 0.5, a.y - ny * FEATHER * 0.5);
-                let top_b = Point::new(b.x - nx * FEATHER * 0.5, b.y - ny * FEATHER * 0.5);
+                let feather = feathers[i];
+                let depth = SHADE_DEPTH + feather;
+                let from = Point::new(a.x, a.y - feather * 0.5);
+                // `depth` straight down is this far along the normal.
+                let reach = depth * ny;
                 let fill = gradient::Linear::new(
-                    top_a,
-                    Point::new(top_a.x + nx * span, top_a.y + ny * span),
+                    from,
+                    Point::new(from.x + nx * reach, from.y + ny * reach),
                 )
                 .add_stop(0.0, Color { a: 0.0, ..lit })
-                .add_stop(FEATHER / span, lit)
+                .add_stop(feather / depth, lit)
                 .add_stop(1.0, shaded);
                 let quad = Path::new(|path| {
-                    path.move_to(top_a);
-                    path.line_to(top_b);
+                    path.move_to(Point::new(a.x, a.y - headroom(i)));
+                    path.line_to(Point::new(b.x, b.y - headroom(i + 1)));
                     path.line_to(Point::new(b.x, base));
                     path.line_to(Point::new(a.x, base));
                     path.close();
@@ -255,5 +281,94 @@ impl<Message> canvas::Program<Message> for SnowCanvas<'_> {
         }
         geometry.push(frame.into_geometry());
         geometry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::PileKey;
+    use iced::advanced::Renderer as _;
+    use iced::advanced::graphics::geometry::Renderer as _;
+    use iced::advanced::renderer::Headless;
+    use iced::{Font, Pixels, Size};
+
+    /// Draws the scene over black with the software renderer, which needs no graphics card.
+    /// Returns the red channel, row by row.
+    fn render(scene: &Scene, cfg: &SnowConfig, scale: f32) -> (usize, Vec<u8>) {
+        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let bounds = Rectangle::with_size(Size::new(scene.width, scene.height));
+        let (sprites, piles) = (Sprites::new(cfg), canvas::Cache::new());
+        let snow = SnowCanvas {
+            scene,
+            sprites: &sprites,
+            piles: Some(&piles),
+            config: cfg,
+            time: 0.0,
+            scale,
+        };
+        renderer.reset(bounds);
+        for layer in canvas::Program::<()>::draw(
+            &snow,
+            &(),
+            &renderer,
+            &Theme::Dark,
+            bounds,
+            Cursor::Unavailable,
+        ) {
+            renderer.draw_geometry(layer);
+        }
+        let (width, height) = (scene.width * scale, scene.height * scale);
+        let size = Size::new(width as u32, height as u32);
+        let pixels = renderer.screenshot(size, scale, Color::BLACK);
+        (
+            size.width as usize,
+            pixels.chunks(4).map(|pixel| pixel[0]).collect(),
+        )
+    }
+
+    #[test]
+    fn a_disturbed_pile_has_no_seams() {
+        // See-through snow, so that pieces which overlap show up as well as ones that gape.
+        let cfg = SnowConfig {
+            max_opacity: 0.6,
+            ..SnowConfig::default()
+        };
+        let mut scene = Scene::new((0.0, 0.0), 400.0, 200.0, &cfg, 7);
+        scene.flakes.clear();
+        scene.visibility = 1.0;
+        let pile = &mut scene.piles[0];
+        assert_eq!(pile.key, PileKey::Ground);
+        // Deep snow with a trench cut through it, and loose lumps on the trench floor.
+        for (i, height) in pile.bins.iter_mut().enumerate() {
+            *height = match i {
+                30..70 => 60.0 + (i % 5) as f32 * 3.0,
+                _ => 150.0,
+            };
+        }
+
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (width, red) = render(&scene, &cfg, scale);
+            let pile = &scene.piles[0];
+            // Everything well below the surface has the one color of deep snow.
+            let deep = red[red.len() - width];
+            for (at, value) in red.iter().enumerate() {
+                let (x, y) = ((at % width) as f32 / scale, (at / width) as f32 / scale);
+                let lowest = (-4..=4)
+                    .map(|i| pile.height_at(x + i as f32 * BIN))
+                    .fold(f32::MAX, f32::min);
+                if y > pile.y - lowest + SHADE_DEPTH + 2.0 && y < pile.y - 1.0 {
+                    assert!(
+                        value.abs_diff(deep) <= 2,
+                        "seam at ({x}, {y}), scale {scale}: {value} in snow of {deep}"
+                    );
+                }
+            }
+        }
     }
 }
