@@ -5,3 +5,6 @@
 .idea/
 .vscode/
 .zed/
+
+# Research and measurements, only kept locally
+/lab/
