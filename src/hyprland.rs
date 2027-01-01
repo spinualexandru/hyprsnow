@@ -1,8 +1,9 @@
 //! Watches Hyprland and reports what is on screen.
 //!
 //! A background thread asks Hyprland for the monitors and windows whenever its event socket
-//! says something changed, and on a slow timer as well, because dragging or resizing a window
-//! with the mouse sends no events. The UI only hears about it when the answer is different.
+//! says something changed. Dragging or resizing a window with the mouse sends no events, so it
+//! also keeps an eye on the focused window, and looks at all of them many times a second for as
+//! long as something moves. The UI only hears about it when the answer is different.
 //!
 //! This talks to Hyprland's sockets directly and reads only the JSON fields it needs, so a
 //! Hyprland release that adds or drops fields elsewhere does not break it.
@@ -18,7 +19,12 @@ use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How often to look at the windows while they rest.
 const WORLD_INTERVAL: Duration = Duration::from_millis(200);
+/// And while one of them moves, so that the snow on it stays on it.
+const DRAG_INTERVAL: Duration = Duration::from_millis(16);
+/// Windows that have not moved for this long are at rest.
+const REST_AFTER: Duration = Duration::from_millis(300);
 /// The same safety net while no snow is on screen. Hyprland's events do the real work then.
 const IDLE_WORLD_INTERVAL: Duration = Duration::from_secs(5);
 const CURSOR_INTERVAL: Duration = Duration::from_millis(33);
@@ -92,6 +98,8 @@ pub struct MonitorInfo {
     pub scale: f32,
     /// A window is in real fullscreen here, so the snow should get out of the way.
     pub fullscreen: bool,
+    /// The display is switched off.
+    pub dark: bool,
     /// Height of a bar reserved at the bottom of the monitor.
     pub reserved_bottom: f32,
     /// Number of surfaces owned by this process at each Wayland layer level.
@@ -120,6 +128,7 @@ impl World {
                 height: 1080.0,
                 scale: 1.0,
                 fullscreen: false,
+                dark: false,
                 reserved_bottom: 0.0,
                 surfaces: [0; 4],
             }],
@@ -371,6 +380,7 @@ fn parse_world(monitors: &Value, clients: &Value, layers: &Value, decor: Decor) 
                 scale,
                 fullscreen: shows(&monitor["activeWorkspace"])
                     || shows(&monitor["specialWorkspace"]),
+                dark: monitor["dpmsStatus"] == false,
                 reserved_bottom: number(&monitor["reserved"][3]),
                 surfaces: own_surfaces(layers, name),
             })
@@ -393,14 +403,18 @@ fn parse_world(monitors: &Value, clients: &Value, layers: &Value, decor: Decor) 
     })
 }
 
-fn sample_cursor() -> Option<(i32, i32)> {
-    let reply = request(&["cursorpos"])?;
+/// Takes note of where the pointer is. Returns that, and which window has the focus and where it
+/// is: the one that gets dragged.
+fn sample_cursor() -> Option<((i32, i32), Value)> {
+    let reply = request(&["cursorpos", "activewindow"])?;
     let position = (number(&reply[0]["x"]) as i32, number(&reply[0]["y"]) as i32);
     CURSOR_X.store(position.0, Ordering::Relaxed);
     CURSOR_Y.store(position.1, Ordering::Relaxed);
     let next = CURSOR_SAMPLE.load(Ordering::Relaxed).wrapping_add(1).max(1);
     CURSOR_SAMPLE.store(next, Ordering::Relaxed);
-    Some(position)
+    let window = &reply[1];
+    let place = Value::from_iter(["address", "at", "size"].map(|key| window[key].clone()));
+    Some((position, place))
 }
 
 /// Pokes `wake` every time Hyprland reports an event. We do not parse them: any event is a
@@ -433,6 +447,8 @@ fn watch(output: UnboundedSender<World>) {
     let mut next_cursor = Instant::now();
     let mut cursor_at = (i32::MIN, i32::MIN);
     let mut cursor_moved = Instant::now();
+    let mut focused = Value::Null;
+    let mut windows_moved: Option<Instant> = None;
     let mut decor = Decor::default();
     let mut decor_at: Option<Instant> = None;
 
@@ -466,9 +482,15 @@ fn watch(output: UnboundedSender<World>) {
 
         let now = Instant::now();
         if track_cursor && now >= next_cursor {
-            if let Some(position) = sample_cursor().filter(|position| *position != cursor_at) {
-                cursor_at = position;
-                cursor_moved = now;
+            if let Some((position, place)) = sample_cursor() {
+                if position != cursor_at {
+                    cursor_at = position;
+                    cursor_moved = now;
+                }
+                if place != focused {
+                    focused = place;
+                    next_look = now;
+                }
             }
             // A resting pointer does not need thirty looks a second.
             let idle = now.duration_since(cursor_moved) > CURSOR_IDLE_AFTER;
@@ -500,13 +522,21 @@ fn watch(output: UnboundedSender<World>) {
             }
             None => World::unknown(),
         };
+        if last
+            .as_ref()
+            .is_some_and(|last| last.windows != world.windows)
+        {
+            windows_moved = Some(now);
+        }
         next_look = Instant::now()
             + if world == World::unknown() {
                 RETRY_INTERVAL
-            } else if ANIMATING.load(Ordering::Relaxed) {
-                WORLD_INTERVAL
-            } else {
+            } else if !ANIMATING.load(Ordering::Relaxed) {
                 IDLE_WORLD_INTERVAL
+            } else if windows_moved.is_some_and(|at| now.duration_since(at) < REST_AFTER) {
+                DRAG_INTERVAL
+            } else {
+                WORLD_INTERVAL
             };
         if refresh || last.as_ref() != Some(&world) {
             last = Some(world.clone());
@@ -578,6 +608,20 @@ mod tests {
         let world = parse_world(&monitors(), &clients, &Value::Null, Decor::default()).unwrap();
         assert_eq!(world.alive, [1, 2, 3, 4, 5]);
         assert!(!world.monitors[0].fullscreen);
+    }
+
+    #[test]
+    fn a_display_is_on_unless_hyprland_says_otherwise() {
+        let mut monitors = monitors();
+        for (status, dark) in [
+            (json!(null), false),
+            (json!(true), false),
+            (json!(false), true),
+        ] {
+            monitors[0]["dpmsStatus"] = status;
+            let world = parse_world(&monitors, &json!([]), &Value::Null, Decor::default());
+            assert_eq!(world.unwrap().monitors[0].dark, dark);
+        }
     }
 
     #[test]

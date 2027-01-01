@@ -8,18 +8,22 @@ https://github.com/user-attachments/assets/2a56d889-c336-48d6-a13f-fba55e9aadbb
 ## What it does
 
 - **Depth.** Far flakes are small, dim and slow. Near ones are large and bright, and a few pass close enough to be out
-  of focus. Larger flakes are drawn as six-armed crystals that turn as they fall.
+  of focus.
+- **Flakes.** Most are lumpy clusters, as in real snow, with a six-armed star now and then. They tilt and rock as they
+  fall. Your own images tumble like petals and show their backs. A thin outline keeps them visible on bright windows.
 - **Layers.** Set `layer = "both"` to see distant flakes behind windows while nearby flakes fall in front. Both layers
   share the configured flake count. Only nearby flakes settle on windows and the ground.
 - **Wind.** Each flake flutters on its own, and all of them follow gusts that sweep across the screen and small eddies
   that make them wander. You can add a steady wind on top.
-- **Accumulation.** Snow builds up on the top edge of every visible window and on the ground. It slumps when it gets too
-  steep, melts slowly, and falls off when the window moves or closes. Set `window_collision = false` to let the snow
-  fall past windows and only pile up on the ground.
-- **Pointer.** Flakes steer around the mouse pointer, and sweeping the pointer through lying snow knocks it off.
+- **Accumulation.** Snow builds up on the top edge of every visible window and on the ground. It stands until it gets
+  too steep, then it slides and spills over the ends. It also melts slowly. Carry a window about gently and its snow
+  stays on it. Yank it away or close it, and the snow falls. Set `window_collision = false` to let the snow fall past
+  windows and only pile up on the ground.
+- **Pointer.** Flakes steer around the mouse pointer. Sweep it through lying snow and it digs a trench, pushes a wave
+  ahead of it and throws lumps over the edge.
 - **Monitors.** Every monitor gets its own snow, at its own scale. Monitors can be plugged in and out while it runs.
 - **Fullscreen.** The snow fades out on a monitor that shows a fullscreen window, and comes back afterwards. With every
-  monitor in fullscreen, hyprsnow stops drawing and sleeps.
+  monitor in fullscreen or switched off, hyprsnow stops drawing and sleeps.
 
 ## Quickstart
 
@@ -71,7 +75,7 @@ for example `pile_height` is `--pile-height`.
 | `gusts`              | `--gusts <float>`         | `1.0`       | Strength of the gusts that come and go. 0 = none.                                       |
 | `turbulence`         | `--turbulence <float>`    | `1.0`       | Strength of the small eddies that make flakes wander. 0 = none.                         |
 | `depth`              | `--depth <0-1>`           | `1.0`       | Depth effect. 0 makes all flakes equally bright and sharp.                              |
-| `crystals`           | `--no-crystals`           | `true`      | Draw larger flakes as crystals. Off draws every flake as a dot.                         |
+| `crystals`           | `--no-crystals`           | `true`      | Draw flakes as clusters of crystals, a few as stars. Off draws every flake as a dot.    |
 | `color`              | `--color <hex>`           | `"#ffffff"` | Color of the snow.                                                                      |
 | `max_opacity`        | `--max-opacity <0-1>`     | `1.0`       | Opacity of the brightest flakes. 0.0 = invisible, 1.0 = solid.                          |
 | `pile_height`        | `--pile-height <float>`   | `12.0`      | How high snow piles up on a window, in pixels. 0 turns accumulation off.                |
@@ -83,7 +87,7 @@ for example `pile_height` is `--pile-height`.
 | `layer`              | `--layer <name>`          | `"overlay"` | `overlay` or `top` in front, `bottom` or `background` behind, `both` on both sides.    |
 | `show_on_fullscreen` | `--show-on-fullscreen`    | `false`     | Keep snowing over fullscreen windows.                                                   |
 | `monitors`           | `--monitor <name...>`     | all         | Only snow on these outputs, for example `{ "DP-1" }`. See `hyprctl monitors`.           |
-| `image_paths`        | `--image-path <path...>`  | none        | Images to use as snowflakes instead of the built-in ones. Use a transparent background. |
+| `image_paths`        | `--image-path <path...>`  | none        | Images to use as flakes, with a transparent background. Piles take on their color.      |
 
 ## Configuration
 
@@ -124,6 +128,11 @@ Command line flags override the config file, and keep overriding it after a relo
 ### Some looks to try
 
 ```lua
+-- Cherry petals. The piles take the color of the images, unless you set `color`.
+return { image_paths = { "~/Pictures/petal1.png", "~/Pictures/petal2.png" }, size_min = 6, size_max = 12 }
+```
+
+```lua
 -- A calm night: slow, sparse, no wind
 return { intensity = 2, speed_max = 50, gusts = 0, turbulence = 0.5 }
 ```
@@ -146,7 +155,7 @@ table, and replace the repeated `image_path = ...` lines with a single `image_pa
 ## Hyprland Integration
 
 hyprsnow reads the monitors and windows from Hyprland's IPC sockets. It reacts to Hyprland's events, and also checks a
-few times a second, so it keeps up when you drag or resize a window with the mouse.
+few times a second, or 60 times while a window is moving, so the snow stays on a window that you drag or resize.
 
 Unless `window_collision` is off, snow settles on the part of a window's top edge that you can actually see. An edge
 that is covered by a floating window or sits on a hidden workspace collects nothing, but keeps the snow it already had
@@ -159,13 +168,8 @@ no fullscreen detection there.
 
 ## Performance
 
-hyprsnow redraws the whole overlay every frame, so it is never free. On a 2560x1600 laptop panel at the default 60 fps
-it uses about 7% of one CPU core. Lower `fps` to trade smoothness for battery: 30 uses a little over half of that. Battery
-impact has not been measured.
-
-On a 1920×1080 headless Hyprland output at scale 1, the release build used 5.7% of one CPU core with
-`--layer overlay` and 6.5% with `--layer both`. Each figure averages two 12-second samples of the hyprsnow
-process at the default intensity and 60 fps. GPU and compositor time are outside this measurement.
+Lower `fps` to reduce the load: 30 takes about half the CPU and GPU time of the default 60. Battery impact has not been
+measured.
 
 ## Dependencies
 
