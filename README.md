@@ -168,23 +168,8 @@ no fullscreen detection there.
 
 ## Performance
 
-hyprsnow redraws the whole overlay every frame, and each time Hyprland has to put the whole screen together again. The
-GPU does most of the work for that, so the CPU use of hyprsnow alone shows only a small part of the cost.
-
-Measured on a laptop with a Core i9-14900HX and its Intel GPU, at 2560x1600, 60 fps and the default options. The CPU is
-in percent of one core, the GPU in percent of its time. Without snow, and with nothing else moving, all of it is close
-to 0:
-
-| Desktop                              | hyprsnow | Hyprland | GPU |
-|--------------------------------------|----------|----------|-----|
-| Empty                                | 4%       | 2%       | 23% |
-| Opaque windows                       | 4%       | 3%       | 27% |
-| See-through windows with blur, tiled | 6%       | 4%       | 35% |
-| The same, floating                   | 6%       | 5%       | 40% |
-| The same, with a large blur          | 5%       | 4%       | 46% |
-
-These are a rough guide, because clock speeds change with the load. `fps = 30` takes about half of that. Battery impact
-has not been measured.
+Lower `fps` to reduce the load: 30 takes about half the CPU and GPU time of the default 60. Battery impact has not been
+measured.
 
 ## Dependencies
 
